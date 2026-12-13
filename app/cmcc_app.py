@@ -54,7 +54,9 @@ _last_login = 0.0
 
 def _ssl_context() -> ssl.SSLContext:
     context = ssl.create_default_context(cafile=certifi.where())
-    context.options |= ssl.OP_LEGACY_SERVER_CONNECT
+    # OP_LEGACY_SERVER_CONNECT 是 Python 3.12+ 才暴露的常量（OpenSSL 值为 0x4）。
+    # 镜像基于 Python 3.11，此属性缺失，直接访问会 AttributeError。
+    context.options |= getattr(ssl, "OP_LEGACY_SERVER_CONNECT", 0x4)
     return context
 
 

@@ -30,6 +30,9 @@ services:
     restart: "no"
     depends_on:
       - mobile-number-manager
+    # 绕过镜像自带 entrypoint 的 usermod（宿主机共享目录属组在镜像内不存在会报错退出）
+    user: "0:0"
+    entrypoint: ["mitmweb"]
     ports:
       - "${CAPTURE_PROXY_PORT:-8888}:8888"
       - "${CAPTURE_WEB_PORT:-10010}:10010"
@@ -41,11 +44,11 @@ services:
       - ./openssl-legacy.cnf:/home/mitmproxy/openssl-legacy.cnf:ro
     environment:
       TZ: Asia/Shanghai
+      HOME: /home/mitmproxy
       OPENSSL_CONF: /home/mitmproxy/openssl-legacy.cnf
       CAPTURE_SERVICE_URL: http://mobile-number-manager:10086/api/credentials/import
       CAPTURE_API_TOKEN: "${API_TOKEN:-}"
     command:
-      - mitmweb
       - --listen-host
       - "0.0.0.0"
       - --listen-port
