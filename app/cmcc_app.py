@@ -22,7 +22,7 @@ import aiohttp
 import certifi
 
 from .crypto import aes_cbc_decrypt, aes_cbc_encrypt
-from .mobile import AuthExpired, Maintenance, NetworkError, ProtocolDrift
+from .mobile import AuthExpired, Maintenance, NetworkError, ProtocolDrift, RateLimited
 
 HOST_LOGIN = "client.app.coc.10086.cn"
 HOST_BIZ = "clientaccess.10086.cn"
@@ -235,7 +235,10 @@ class CmccAppClient:
         code, desc = out.get("retCode"), out.get("retDesc") or ""
         if code != OK:
             message = f"autoLogin {code} {desc}".strip()
-            if code in LOGIN_RATE_LIMITED or LOGIN_TEMPORARY_HINTS.search(desc):
+            if code in LOGIN_RATE_LIMITED:
+                # 风控限流：凭据有效，冷却后可恢复，单独归类以便界面给出准确提示。
+                raise RateLimited(message)
+            if LOGIN_TEMPORARY_HINTS.search(desc):
                 raise Maintenance(message)
             raise AuthExpired(message)
         cookie = session_cookie(cookies)

@@ -57,6 +57,14 @@ class Maintenance(Exception):
     """Carrier-wide upgrade notice; credentials are still valid."""
 
 
+class RateLimited(Exception):
+    """Login rejected by carrier risk control (e.g. autoLogin 233031).
+
+    凭据本身有效，只是短时间内的登录/查询次数触发了风控，需要静默冷却后重试。
+    与 Maintenance 区分：不必去探测维护公告，也不该触发掉线预警。
+    """
+
+
 class NetworkError(Exception):
     """Transport failure or unexpected HTTP status."""
 

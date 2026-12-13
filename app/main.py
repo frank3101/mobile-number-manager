@@ -99,7 +99,11 @@ async def refresh_account(account_id: str, force: bool = False) -> dict[str, Any
             status = service.failure_status(err)
             streak = int(account.get("fail_streak") or 0) + 1
             interval = service.interval(account)
-            if status == "maintenance":
+            if status == "rate_limited":
+                # 运营商风控（如移动 autoLogin 233031）通常需 1~3 小时冷却，
+                # 退避取 1.5 小时，避免频繁重试把限流越拖越久。
+                delay = 5400
+            elif status == "maintenance":
                 delay = 3600
             elif status == "auth_expired":
                 delay = max(900, interval * 60)

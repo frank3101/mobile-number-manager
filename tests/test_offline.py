@@ -110,11 +110,17 @@ def test_mobile_transport_retries_business_but_not_login(monkeypatch):
     assert login.calls == 1
 
 
-def test_auto_capture_only_accepts_exact_login_request():
+def test_auto_capture_accepts_mobile_login_domains():
     credential = "A" * 256
     assert extract_auto_login(LOGIN_HOST, LOGIN_PATH, credential.encode()) == credential
     assert extract_auto_login(LOGIN_HOST, LOGIN_PATH + "?v=1", credential.encode()) == credential
-    assert extract_auto_login("other.10086.cn", LOGIN_PATH, credential.encode()) is None
+    # 不同版本 App 会换用 client.app.10086.cn 等域名，同属 10086.cn 都要能抓
+    assert extract_auto_login("client.app.10086.cn", LOGIN_PATH, credential.encode()) == credential
+    assert extract_auto_login("lep-asc.app.10086.cn", LOGIN_PATH, credential.encode()) == credential
+    # 非 10086.cn 域一律拒绝，避免抓到无关凭证
+    assert extract_auto_login("evil.example.com", LOGIN_PATH, credential.encode()) is None
+    assert extract_auto_login("not10086.cn", LOGIN_PATH, credential.encode()) is None
+    # 路径不含 autologin 的请求不当作登录凭证
     assert extract_auto_login(LOGIN_HOST, "/other", credential.encode()) is None
     assert extract_auto_login(LOGIN_HOST, LOGIN_PATH, b"") is None
     assert extract_auto_login(LOGIN_HOST, LOGIN_PATH, b"short") is None
@@ -611,3 +617,11 @@ def test_containerctl_degrades_without_docker_socket(monkeypatch):
     with pytest.raises(ValueError):
         asyncio.run(containerctl.set_capture("restart"))
 
+
+
+def test_rate_limited_status_mapping():
+    """风控限流要独立成 rate_limited，不能再落到「运营商维护」。"""
+    from app.insights import OFFLINE_STATUSES, STATUS_LABELS
+
+    assert STATUS_LABELS["rate_limited"] == "登录频繁·冷却中"
+    assert "rate_limited" in OFFLINE_STATUSES

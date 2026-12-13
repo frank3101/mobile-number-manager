@@ -76,6 +76,9 @@ def build_account_message(account: dict[str, Any], kind: str,
 async def notify_account(store: Store, account: dict[str, Any]) -> None:
     if not store.data.get("wecom_enabled"):
         return
+    if account.get("status") == "rate_limited":
+        # 风控冷却属暂时状态，不发掉线预警，避免被误读成掉号。
+        return
     webhook = store.wecom_webhook()
     if not webhook:
         return

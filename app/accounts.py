@@ -12,7 +12,7 @@ from .carriers.base import CarrierAuthError, CarrierError, ParseAnomalyError
 from .carriers.telecom import TelecomClient
 from .carriers.unicom import UnicomClient, parse_app_credential
 from .cmcc_app import CmccAppClient
-from .mobile import AuthExpired, Maintenance, NetworkError, ProtocolDrift
+from .mobile import AuthExpired, Maintenance, NetworkError, ProtocolDrift, RateLimited
 from .store import Store
 
 LABELS = {"mobile": "中国移动", "unicom": "中国联通", "telecom": "中国电信"}
@@ -155,10 +155,12 @@ class AccountService:
     def failure_status(self, err: Exception) -> str:
         if isinstance(err, AuthExpired):
             return "auth_expired"
+        if isinstance(err, RateLimited):
+            return "rate_limited"
         if isinstance(err, CarrierAuthError):
             detail = str(err)
             if "频繁" in detail or "rate_limit" in detail:
-                return "maintenance"
+                return "rate_limited"
             return "auth_expired"
         if isinstance(err, Maintenance):
             return "maintenance"
