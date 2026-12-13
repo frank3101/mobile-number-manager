@@ -18,6 +18,10 @@ from mitmproxy import ctx, http
 
 LOGIN_HOST = "client.app.coc.10086.cn"
 LOGIN_PATH = "/biz-orange/LN/uamrandcodelogin/autoLogin"
+# 移动 App 不同版本/渠道会用不同域名（如 client.app.10086.cn），
+# 因此按「*.10086.cn + 路径含 autologin」匹配，避免换个域名就抓不到。
+MOBILE_HOST_SUFFIX = ".10086.cn"
+LOGIN_PATH_HINTS = ("autologin",)
 UNICOM_HOSTS = {
     "m.client.10010.com",
     "loginxhm.10010.com",
@@ -35,9 +39,17 @@ SERVICE_URL = os.getenv("CAPTURE_SERVICE_URL", "http://127.0.0.1:10086/api/crede
 API_TOKEN = os.getenv("CAPTURE_API_TOKEN", "").strip()
 
 
+def _looks_like_mobile_login(host: str, path: str) -> bool:
+    """移动 App 登录请求：10086.cn 域下、路径含 autologin。"""
+    if not host.endswith(MOBILE_HOST_SUFFIX):
+        return False
+    low = path.split("?", 1)[0].lower()
+    return any(hint in low for hint in LOGIN_PATH_HINTS)
+
+
 def extract_auto_login(host: str, path: str, content: bytes | None) -> str | None:
-    """Return the credential body only for the exact App autoLogin request."""
-    if host != LOGIN_HOST or path.split("?", 1)[0] != LOGIN_PATH:
+    """Return the credential body only for a China Mobile App autoLogin request."""
+    if not _looks_like_mobile_login(host, path):
         return None
     if not content:
         return None
@@ -111,6 +123,7 @@ def extract_unicom_login(flow: http.HTTPFlow) -> dict[str, str] | None:
 class AutoLoginImporter:
     def __init__(self) -> None:
         self.imported: set[str] = set()
+        self._seen_login_paths: set[str] = set()
 
     def _import(self, carrier: str, credential: str, phone: str = "") -> None:
         key = carrier + ":" + phone
@@ -143,10 +156,22 @@ class AutoLoginImporter:
         if credential is not None:
             if flow.response is not None and flow.response.status_code == 200:
                 self._import("mobile", credential)
+            else:
+                status = flow.response.status_code if flow.response is not None else "no-response"
+                ctx.log.warn("mobile autoLogin captured but status=%s, skipped" % status)
             return
         unicom = extract_unicom_login(flow)
         if unicom is not None:
             self._import("unicom", json.dumps(unicom, ensure_ascii=False), unicom["phone"])
+            return
+        # 诊断用：10086.cn 域下带 login 的请求但未识别成凭证，只记 host+path，不记内容。
+        host = flow.request.host
+        path = flow.request.path.split("?", 1)[0]
+        if host.endswith(MOBILE_HOST_SUFFIX) and "login" in path.lower():
+            key = host + path
+            if key not in self._seen_login_paths:
+                self._seen_login_paths.add(key)
+                ctx.log.info("seen login request (not imported): %s%s" % (host, path))
 
 
 addons = [AutoLoginImporter()]
