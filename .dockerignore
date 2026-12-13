@@ -1,0 +1,10 @@
+__pycache__/
+.pytest_cache/
+.venv/
+*.pyc
+data/
+capture-certs/
+.env
+.state_key
+*.md
+tests/

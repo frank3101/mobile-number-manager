@@ -1,0 +1,60 @@
+version: "3.8"
+
+services:
+  mobile-number-manager:
+    build: .
+    image: ghcr.io/frank3101/mobile-number-manager:latest
+    container_name: mobile-number-manager
+    restart: unless-stopped
+    ports:
+      - "${PORT:-10086}:10086"
+    volumes:
+      - ./data:/data
+      # 只读挂载，供面板「抓包助手」下载手机要安装的 CA 证书
+      - ./capture-certs:/capture-certs:ro
+      # 让面板按钮可以启动/停止抓包容器；本机 Windows 运行不需要
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      TZ: Asia/Shanghai
+      INTERVAL_MINUTES: "${INTERVAL_MINUTES:-60}"
+      REQUEST_TIMEOUT: "25"
+      API_TOKEN: "${API_TOKEN:-}"
+      STATE_KEY: "${STATE_KEY:-}"
+      PROXY: "${PROXY:-}"
+
+  # 手机代理抓包容器：随 compose 一起创建。
+  # 平时可在面板「抓包助手」里点按钮停止，需要抓包时再点启动。
+  capture:
+    image: mitmproxy/mitmproxy:latest
+    container_name: mobile-number-manager-capture
+    restart: "no"
+    depends_on:
+      - mobile-number-manager
+    ports:
+      - "${CAPTURE_PROXY_PORT:-8888}:8888"
+      - "${CAPTURE_WEB_PORT:-10010}:10010"
+    volumes:
+      # 自动识别移动 autoLogin / 联通登录并写回主服务
+      - ./tools/auto_login_capture.py:/home/mitmproxy/addon.py:ro
+      # CA 证书持久化，与主服务共享，面板可直接下载
+      - ./capture-certs:/home/mitmproxy/.mitmproxy
+      - ./openssl-legacy.cnf:/home/mitmproxy/openssl-legacy.cnf:ro
+    environment:
+      TZ: Asia/Shanghai
+      OPENSSL_CONF: /home/mitmproxy/openssl-legacy.cnf
+      CAPTURE_SERVICE_URL: http://mobile-number-manager:10086/api/credentials/import
+      CAPTURE_API_TOKEN: "${API_TOKEN:-}"
+    command:
+      - mitmweb
+      - --listen-host
+      - "0.0.0.0"
+      - --listen-port
+      - "8888"
+      - --web-host
+      - "0.0.0.0"
+      - --web-port
+      - "10010"
+      - --set
+      - web_password=mitm2026
+      - "-s"
+      - /home/mitmproxy/addon.py
