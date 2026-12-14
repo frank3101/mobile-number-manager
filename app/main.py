@@ -27,7 +27,8 @@ from .notifications import notify_account, send_wecom, valid_webhook
 from .store import Store
 from .wecom_app import (
     DEFAULT_API_BASE, allowed_user, api_base, app_config, app_configured,
-    build_echo, check_api, command_for_content, decrypt_message, exit_label,
+    build_echo, check_api, command_for_content, command_for_key, create_app_menu,
+    decrypt_message, exit_label,
     exit_mode, format_balances, format_low_balances, is_private_base,
     mask_proxy, normalize_api_base, normalize_proxy, parse_callback_xml,
     send_app_text, verify_signature,
@@ -750,6 +751,10 @@ async def wecom_callback(request: Request) -> PlainTextResponse:
         if not allowed_user(cfg, user):
             return PlainTextResponse("success")
         asyncio.create_task(_handle_wecom_command(cfg, user, command_for_content(fields["Content"])))
+    elif fields.get("MsgType") == "event" and fields.get("Event") == "click":
+        command = command_for_key(fields.get("EventKey", ""))
+        if command and allowed_user(cfg, user):
+            asyncio.create_task(_handle_wecom_command(cfg, user, command))
     return PlainTextResponse("success")
 
 
@@ -775,10 +780,23 @@ async def api_test_wecom_app(_token: None = Depends(require_token)) -> dict[str,
         raise HTTPException(status_code=400, detail="请先填写接收测试消息的成员 UserID")
     try:
         await send_app_text(cfg, cfg["admin_user"],
-                            "话费监控企业微信应用已连接成功。\n发送“一键查询”或“余额不足”即可查询。")
+                            "话费监控企业微信应用已连接成功。\n点击应用底部菜单「一键查询」或「余额不足查询」即可查询。")
     except Exception as err:
         raise HTTPException(status_code=400, detail=str(err)) from err
     return {"message": f"测试消息已发送（出口经 {api_base(cfg)}）"}
+
+
+@app.post("/api/notifications/wecom/app/menu")
+async def api_create_wecom_app_menu(_token: None = Depends(require_token)) -> dict[str, str]:
+    """把「一键查询 / 余额不足查询」部署为企业微信应用底部菜单。"""
+    cfg = app_config(store)
+    if not app_configured(store):
+        raise HTTPException(status_code=400, detail="请先完整配置企业微信应用")
+    try:
+        info = await create_app_menu(cfg)
+    except Exception as err:
+        raise HTTPException(status_code=400, detail=str(err)) from err
+    return {"message": "菜单已部署：" + "、".join(info["buttons"]) + "（重新打开企业微信应用即可看到）"}
 
 
 @app.get("/api/balance")

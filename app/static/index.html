@@ -110,7 +110,8 @@ header{border-bottom:1px solid var(--line);background:#101113dd;backdrop-filter:
       <label for="wecomAppSecret">应用 Secret</label><input id="wecomAppSecret" type="password" autocomplete="new-password" placeholder="留空表示不修改已保存的 Secret">
       <div class="settings-row"><div><label for="wecomAppToken">回调 Token</label><input id="wecomAppToken" autocomplete="off"></div><div><label for="wecomAppAesKey">EncodingAESKey</label><input id="wecomAppAesKey" autocomplete="off" placeholder="43 位"></div></div>
       <label for="wecomAdminUser">接收测试消息的成员 UserID</label><input id="wecomAdminUser" placeholder="企业微信成员账号，如 zhangsan">
-      <div class="actions"><button class="primary" id="saveWecom">保存并应用</button><button id="checkWecomApp">检测连通</button><button id="testWecomApp">发送测试消息</button></div>
+      <div class="actions"><button class="primary" id="saveWecom">保存并应用</button><button id="checkWecomApp">检测连通</button><button id="testWecomApp">发送测试消息</button><button id="deployWecomMenu">部署菜单</button></div>
+      <div class="hint">「部署菜单」会在企业微信应用底部生成两个按钮：<b>一键查询</b>、<b>余额不足查询</b>，点击即自动回复结果。</div>
       <div class="form-msg" id="wecomMsg"></div>
       <details style="margin-top:14px">
         <summary style="cursor:pointer;font-weight:600">高级设置（一般不用改）</summary>
@@ -220,6 +221,7 @@ $('copyCallback').onclick=async()=>{try{await navigator.clipboard.writeText($('c
 $('checkWecomApp').onclick=async()=>{const msg=$('wecomMsg');try{$('checkWecomApp').disabled=true;msg.textContent='正在检测…';msg.className='form-msg';const r=await api('/api/notifications/wecom/app/check',{method:'POST'});msg.textContent=r.message;msg.className='form-msg';}catch(e){msg.textContent=e.message;msg.className='form-msg error';}finally{$('checkWecomApp').disabled=false;}};
 $('testNotify').onclick=async()=>{const msg=$('wecomMsg');try{const r=await api('/api/notifications/wecom/test',{method:'POST'});msg.textContent=r.message;msg.className='form-msg';}catch(e){msg.textContent=e.message;msg.className='form-msg error';}};
 $('testWecomApp').onclick=async()=>{const msg=$('wecomMsg');try{$('testWecomApp').disabled=true;msg.textContent='正在发送…';msg.className='form-msg';const r=await api('/api/notifications/wecom/app/test',{method:'POST'});msg.textContent=r.message;msg.className='form-msg';}catch(e){msg.textContent=e.message;msg.className='form-msg error';}finally{$('testWecomApp').disabled=false;}};
+$('deployWecomMenu').onclick=async()=>{const msg=$('wecomMsg');try{$('deployWecomMenu').disabled=true;msg.textContent='正在部署菜单…';msg.className='form-msg';const r=await api('/api/notifications/wecom/app/menu',{method:'POST'});msg.textContent=r.message;msg.className='form-msg';}catch(e){msg.textContent=e.message;msg.className='form-msg error';}finally{$('deployWecomMenu').disabled=false;}};
 async function promptSmsCode(id){const code=(window.prompt('请输入该号码收到的 6 位短信验证码：')||'').trim();if(!code)return;try{const r=await api('/api/accounts/'+id+'/sms/login',{method:'POST',body:JSON.stringify({code})});alert(r.message);await load();}catch(e){alert(e.message);}}
 async function startSmsLogin(id,a,b){b.disabled=true;try{if(!a.sms_pending){const r=await api('/api/accounts/'+id+'/sms/send',{method:'POST'});alert(r.message);await load();}await promptSmsCode(id);}catch(e){alert(e.message);}finally{b.disabled=false;}}
 updateAuth();load().then(fillSettings);loadEvents();setInterval(load,15000);setInterval(loadEvents,30000);

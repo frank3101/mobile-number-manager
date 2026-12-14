@@ -543,6 +543,43 @@ def test_wecom_app_formats_and_commands():
     assert allowed_user({"allowed_users": ""}, "anyone")
 
 
+def test_wecom_app_menu_buttons_and_click_events(monkeypatch):
+    from app.wecom_app import (
+        command_for_key, create_app_menu, menu_payload,
+    )
+    assert command_for_key("BALANCE_ALL") == "balances"
+    assert command_for_key("BALANCE_LOW") == "low"
+    assert command_for_key("一键查询") == "balances"
+    assert command_for_key("unknown") == ""
+    payload = menu_payload()
+    assert [b["name"] for b in payload["button"]] == ["一键查询", "余额不足查询"]
+    assert all(b["type"] == "click" for b in payload["button"])
+
+    calls = []
+
+    async def fake_api(cfg, path, body):
+        calls.append((path, body))
+        if path.startswith("/cgi-bin/gettoken"):
+            return {"errcode": 0, "access_token": "tok", "expires_in": 7200}
+        return {"errcode": 0}
+
+    monkeypatch.setattr("app.wecom_app._api_post", fake_api)
+    monkeypatch.setattr("app.wecom_app._TOKEN_CACHE", {})
+    cfg = {"corp_id": "ww-test", "secret": "s", "agent_id": "1000002"}
+
+    async def run():
+        info = await create_app_menu(cfg)
+        assert info["ok"] is True
+        assert info["buttons"] == ["一键查询", "余额不足查询"]
+
+    asyncio.run(run())
+    menu_calls = [c for c in calls if c[0].startswith("/cgi-bin/menu/create")]
+    assert len(menu_calls) == 1
+    path, body = menu_calls[0]
+    assert "agentid=1000002" in path and "access_token=tok" in path
+    assert [b["key"] for b in body["button"]] == ["BALANCE_ALL", "BALANCE_LOW"]
+
+
 def test_wecom_callback_signature_and_encryption():
     import os
     from app.wecom_app import (

@@ -202,6 +202,40 @@ def command_for_content(content: str) -> str:
     return ""
 
 
+# 企业微信应用底部菜单（click 按钮），点击后回调到本面板
+MENU_BUTTONS = (
+    {"type": "click", "name": "一键查询", "key": "BALANCE_ALL"},
+    {"type": "click", "name": "余额不足查询", "key": "BALANCE_LOW"},
+)
+MENU_KEY_COMMANDS = {
+    "BALANCE_ALL": "balances",
+    "BALANCE_LOW": "low",
+    "一键查询": "balances",
+    "余额不足查询": "low",
+}
+
+
+def command_for_key(event_key: str) -> str:
+    """菜单 click 事件的 EventKey → 查询命令。"""
+    return MENU_KEY_COMMANDS.get((event_key or "").strip(), "")
+
+
+def menu_payload() -> dict[str, Any]:
+    return {"button": [dict(item) for item in MENU_BUTTONS]}
+
+
+async def create_app_menu(cfg: dict[str, str]) -> dict[str, Any]:
+    """在企业微信自建应用里创建「一键查询 / 余额不足查询」两个菜单。"""
+    if not cfg.get("agent_id"):
+        raise ValueError("请先配置企业微信 AgentID")
+    token = await get_access_token(cfg)
+    query = urlencode({"access_token": token, "agentid": cfg["agent_id"]})
+    result = await _api_post(cfg, "/cgi-bin/menu/create?" + query, menu_payload())
+    if result.get("errcode") != 0:
+        raise _api_error("部署企业微信菜单", result)
+    return {"ok": True, "buttons": [item["name"] for item in MENU_BUTTONS]}
+
+
 def allowed_user(cfg: dict[str, str], user: str) -> bool:
     raw = cfg.get("allowed_users") or ""
     allowed = {v.strip() for v in raw.replace("，", ",").replace("|", ",").split(",") if v.strip()}
