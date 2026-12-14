@@ -63,6 +63,18 @@ def _ssl_context() -> ssl.SSLContext:
 SSL_CONTEXT = _ssl_context()
 
 
+def _connect_stage_error(exc: Exception) -> bool:
+    """失败发生在建连/握手阶段时，请求从未到达运营商业务层。
+
+    这类错误（DNS 解析失败、TCP 拒绝、TLS 握手被拒）可以安全重试，不会多消耗
+    一次 autoLogin 配额；而读写超时可能已被服务端处理，不能盲目重放。
+    """
+    if isinstance(exc, ssl.SSLError):
+        return True
+    return isinstance(exc, (aiohttp.ClientConnectorError, aiohttp.ClientConnectionError)) \
+        and not isinstance(exc, (aiohttp.ServerTimeoutError, aiohttp.ServerDisconnectedError))
+
+
 def _md5(text: str) -> str:
     return hashlib.md5(text.encode()).hexdigest()
 
@@ -184,6 +196,10 @@ def _decode(text: str, key: bytes, iv: bytes) -> dict:
 
 
 class CmccAppClient:
+    # 握手阶段的偶发拒绝（SSLV3_ALERT_HANDSHAKE_FAILURE）不代表登录失败，
+    # 允许在「请求未到达业务层」的前提下重连，最多 3 次。
+    login_attempts = 3
+
     def __init__(self, credential: str, proxy: str = "", timeout: int = 25) -> None:
         self.envelope, self.phone = parse_credential(credential)
         self.proxy = proxy
@@ -192,12 +208,15 @@ class CmccAppClient:
 
     async def _post(self, session: aiohttp.ClientSession, host: str, path: str,
                     headers: dict[str, str], body: str,
-                    attempts: int = 1) -> tuple[str, list[str]]:
+                    attempts: int = 1, connect_retry_only: bool = False,
+                    ) -> tuple[str, list[str]]:
         """Retry transient transport failures, but never blindly replay login.
 
         The carrier gateway occasionally rejects TLS negotiation even though the
         same credential works minutes later. Business queries are safe to retry;
-        autoLogin is deliberately attempted only once per scheduled refresh.
+        autoLogin is only replayed when the failure happened before the request
+        reached the carrier (DNS / TCP / TLS handshake), so a retry can never
+        consume an extra login attempt and trigger 233031 risk control.
         """
         last_error: Exception | None = None
         for attempt in range(attempts):
@@ -210,6 +229,8 @@ class CmccAppClient:
                     return await resp.text(), resp.headers.getall("Set-Cookie", [])
             except (aiohttp.ClientError, TimeoutError, ssl.SSLError) as exc:
                 last_error = exc
+                if connect_retry_only and not _connect_stage_error(exc):
+                    break
                 if attempt + 1 < attempts:
                     # Close the pooled connection so the retry performs a fresh
                     # TCP/TLS handshake instead of reusing a broken connection.
@@ -228,6 +249,7 @@ class CmccAppClient:
                 text, cookies = await self._post(
                     session, HOST_LOGIN, PATH_AUTOLOGIN, headers,
                     _encrypt(self.envelope, LOGIN_REQ_KEY, LOGIN_IV),
+                    attempts=self.login_attempts, connect_retry_only=True,
                 )
             finally:
                 _last_login = time.monotonic()

@@ -642,3 +642,15 @@ def test_import_defers_first_query():
     from app.config import Settings
 
     assert Settings().import_query_delay >= 300
+
+
+def test_connect_stage_error_classification():
+    """只有建连/握手失败才允许重放 autoLogin，超时不能重放（可能已被处理）。"""
+    import ssl as _ssl
+
+    from app.cmcc_app import _connect_stage_error
+
+    assert _connect_stage_error(_ssl.SSLError("handshake failure"))
+    assert _connect_stage_error(aiohttp.ClientConnectorError(None, OSError("refused")))
+    assert not _connect_stage_error(TimeoutError("read timeout"))
+    assert not _connect_stage_error(aiohttp.ServerDisconnectedError())
