@@ -22,9 +22,11 @@ services:
       STATE_KEY: "${STATE_KEY:-}"
       PROXY: "${PROXY:-}"
 
-  # 手机代理抓包容器：随 compose 一起创建。
-  # 平时可在面板「抓包助手」里点按钮停止，需要抓包时再点启动。
+  # 手机代理抓包容器：默认不随 docker compose up -d 启动（profiles 隔离）。
+  # 平时保持停止，需要抓包时在面板「抓包助手」里点「启动抓包容器」即可。
+  # 首次创建（或容器被删后重建）用：docker compose --profile capture up -d capture
   capture:
+    profiles: ["capture"]
     image: mitmproxy/mitmproxy:latest
     container_name: mobile-number-manager-capture
     restart: "no"
