@@ -5,6 +5,7 @@ import base64
 import binascii
 import json
 import asyncio
+from types import SimpleNamespace
 
 import aiohttp
 import pytest
@@ -156,10 +157,19 @@ def test_unicom_app_import_updates_and_clears_old_token(tmp_path, monkeypatch):
     async def fake_refresh(account_id, force=False):
         scheduled.append(account_id)
     monkeypatch.setattr(main, "refresh_account", fake_refresh)
-    result = asyncio.run(api_import_credential(CredentialImportIn(
-        carrier="unicom", phone="13000000000",
-        credential='{"token_online":"fresh","appId":"new-app"}'), _token=None))
+    # 导入后是延迟查询：把延迟设为 0，验证任务最终确实会查一次。
+    monkeypatch.setattr(main, "settings", SimpleNamespace(import_query_delay=0), raising=False)
+
+    async def go():
+        res = await api_import_credential(CredentialImportIn(
+            carrier="unicom", phone="13000000000",
+            credential='{"token_online":"fresh","appId":"new-app"}'), _token=None)
+        await asyncio.sleep(0.05)  # 让延迟查询任务执行完
+        return res
+
+    result = asyncio.run(go())
     assert result["phone"] == "13000000000"
+    assert result["query_delay_seconds"] == 0
     assert len(store.accounts()) == 1
     assert store.account_token(account) == ""
     assert account["app_id"] == ""
@@ -625,3 +635,10 @@ def test_rate_limited_status_mapping():
 
     assert STATUS_LABELS["rate_limited"] == "登录频繁·冷却中"
     assert "rate_limited" in OFFLINE_STATUSES
+
+
+def test_import_defers_first_query():
+    """导入凭证后必须延迟查询：手机刚登录过，秒级再请求会被判频繁登录(233031)。"""
+    from app.config import Settings
+
+    assert Settings().import_query_delay >= 300

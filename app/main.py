@@ -340,6 +340,24 @@ async def api_delete_account(account_id: str,
     return {"ok": True}
 
 
+async def _refresh_after_import(account_id: str) -> None:
+    """Import 之后延迟再查，别在秒级内二次打 login 接口。
+
+    手机端那次登录本身就消耗了一次 autoLogin；如果服务端立刻用同一个公网出口
+    再请求一次，移动风控会直接回 233031「登录请求过于频繁」，号码看起来像
+    "抓到了但查询失败"。延迟一段时间可以把两个请求错开。
+    """
+    delay = settings.import_query_delay
+    try:
+        if delay:
+            await asyncio.sleep(delay)
+        await refresh_account(account_id)
+    except asyncio.CancelledError:
+        raise
+    except Exception:  # noqa: BLE001 - 后台任务失败不能影响请求
+        pass
+
+
 @app.post("/api/credentials/import")
 async def api_import_credential(body: CredentialImportIn,
                                 _token: None = Depends(require_token)) -> dict[str, Any]:
@@ -362,9 +380,11 @@ async def api_import_credential(body: CredentialImportIn,
         account_id = account["id"]
     store.event("credential_imported",
                 f"导入{LABELS[body.carrier]} App 登录凭证 {mask_phone(phone)}")
-    asyncio.create_task(refresh_account(account_id, force=True))
+    # 不要立刻 force 查询：手机端刚登录过，秒级再请求会被运营商判为频繁登录。
+    asyncio.create_task(_refresh_after_import(account_id))
     result = status_payload()
     result["phone"] = phone
+    result["query_delay_seconds"] = settings.import_query_delay
     return result
 
 

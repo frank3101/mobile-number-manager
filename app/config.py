@@ -26,6 +26,10 @@ class Settings:
     proxy: str = os.getenv("PROXY", "").strip()
     api_token: str = os.getenv("API_TOKEN", "").strip()
     state_key: str = os.getenv("STATE_KEY", "").strip()
+    # 导入 App 凭证后，延迟多少秒才发起首次查询。
+    # 手机端那次登录刚消耗过 autoLogin，同一公网出口秒级再请求会被移动判定
+    # 为「登录请求过于频繁」(233031)，所以默认等 10 分钟再查。
+    import_query_delay: int = _int("IMPORT_QUERY_DELAY", 600, 0, 7200)
     host: str = os.getenv("HOST", "0.0.0.0")
     port: int = _int("PORT", 10086, 1, 65535)
 
