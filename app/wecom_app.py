@@ -203,14 +203,16 @@ def command_for_content(content: str) -> str:
 
 
 # 企业微信应用底部菜单（click 按钮），点击后回调到本面板
+# 注意：企业微信限制按钮名称不超过 16 字节，中文最多 5 个字
 MENU_BUTTONS = (
     {"type": "click", "name": "一键查询", "key": "BALANCE_ALL"},
-    {"type": "click", "name": "余额不足查询", "key": "BALANCE_LOW"},
+    {"type": "click", "name": "余额不足", "key": "BALANCE_LOW"},
 )
 MENU_KEY_COMMANDS = {
     "BALANCE_ALL": "balances",
     "BALANCE_LOW": "low",
     "一键查询": "balances",
+    "余额不足": "low",
     "余额不足查询": "low",
 }
 

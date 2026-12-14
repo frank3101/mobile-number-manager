@@ -552,7 +552,8 @@ def test_wecom_app_menu_buttons_and_click_events(monkeypatch):
     assert command_for_key("一键查询") == "balances"
     assert command_for_key("unknown") == ""
     payload = menu_payload()
-    assert [b["name"] for b in payload["button"]] == ["一键查询", "余额不足查询"]
+    assert [b["name"] for b in payload["button"]] == ["一键查询", "余额不足"]
+    assert all(len(b["name"].encode()) <= 16 for b in payload["button"])
     assert all(b["type"] == "click" for b in payload["button"])
 
     calls = []
@@ -570,7 +571,7 @@ def test_wecom_app_menu_buttons_and_click_events(monkeypatch):
     async def run():
         info = await create_app_menu(cfg)
         assert info["ok"] is True
-        assert info["buttons"] == ["一键查询", "余额不足查询"]
+        assert info["buttons"] == ["一键查询", "余额不足"]
 
     asyncio.run(run())
     menu_calls = [c for c in calls if c[0].startswith("/cgi-bin/menu/create")]

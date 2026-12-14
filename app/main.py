@@ -780,7 +780,7 @@ async def api_test_wecom_app(_token: None = Depends(require_token)) -> dict[str,
         raise HTTPException(status_code=400, detail="请先填写接收测试消息的成员 UserID")
     try:
         await send_app_text(cfg, cfg["admin_user"],
-                            "话费监控企业微信应用已连接成功。\n点击应用底部菜单「一键查询」或「余额不足查询」即可查询。")
+                            "话费监控企业微信应用已连接成功。\n点击应用底部菜单「一键查询」或「余额不足」即可查询。")
     except Exception as err:
         raise HTTPException(status_code=400, detail=str(err)) from err
     return {"message": f"测试消息已发送（出口经 {api_base(cfg)}）"}
