@@ -1,0 +1,15 @@
+[Unit]
+Description=WeCom qyapi outbound proxy for mobile-balance
+After=network.target
+
+[Service]
+Type=simple
+# 80 端口已被微信代理占用，这里固定用 8080，两者互不干扰
+Environment=RELAY_PORT=8080
+Environment=QYAPI_TARGET=https://qyapi.weixin.qq.com
+ExecStart=/usr/bin/python3 /opt/wecom-relay/wecom_relay.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

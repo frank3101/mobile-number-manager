@@ -26,9 +26,11 @@ from .insights import account_insights
 from .notifications import notify_account, send_wecom, valid_webhook
 from .store import Store
 from .wecom_app import (
-    allowed_user, app_config, app_configured, build_echo, command_for_content,
-    decrypt_message, format_balances, format_low_balances, parse_callback_xml,
-    send_app_text, verify_signature,
+    DEFAULT_API_BASE, allowed_user, api_base, app_config, app_configured,
+    build_echo, check_api, command_for_content, decrypt_message, exit_label,
+    exit_mode, format_balances, format_low_balances, mask_proxy,
+    normalize_api_base, normalize_proxy, parse_callback_xml, send_app_text,
+    verify_signature,
 )
 
 STATIC = Path(__file__).parent / "static"
@@ -72,6 +74,14 @@ def status_payload() -> dict[str, Any]:
         "wecom_corp_id": store.data.get("wecom_corp_id") or "",
         "wecom_admin_user": store.data.get("wecom_admin_user") or "",
         "wecom_allowed_users": store.data.get("wecom_allowed_users") or "",
+        "wecom_api_base": store.wecom_api_base(),
+        "wecom_api_base_effective": api_base(app_config(store)),
+        "wecom_api_base_default": DEFAULT_API_BASE,
+        "wecom_proxy": mask_proxy(store.wecom_proxy()),
+        "wecom_proxy_set": bool(store.wecom_proxy()),
+        "wecom_exit_mode": exit_mode(app_config(store)),
+        "wecom_exit_label": exit_label(app_config(store)),
+        "wecom_public_base": store.data.get("wecom_public_base") or "",
         "wecom_callback_path": "/api/wecom/callback",
         "has_cookie": any(a["has_credential"] for a in accounts),
     }
@@ -87,6 +97,13 @@ async def refresh_account(account_id: str, force: bool = False) -> dict[str, Any
         raise HTTPException(status_code=404, detail="账号不存在")
     lock = account_locks.setdefault(account_id, asyncio.Lock())
     async with lock:
+        if not service.ready_to_query(account):
+            # 还没有短信登录/App 凭证：保持“等待查询”，不要记成凭证失效。
+            if account.get("status") != "pending" or account.get("last_error"):
+                account.update(status="pending", last_error="", fail_streak=0,
+                               next_attempt_at=None)
+                store.save()
+            return store.account_view(account)
         if not force and store.account_sms_state(account):
             return store.account_view(account)
         if not force and account.get("next_attempt_at") and time.time() < float(account["next_attempt_at"]):
@@ -147,6 +164,8 @@ async def scheduler() -> None:
                 if not account.get("enabled", True):
                     continue
                 if store.account_sms_state(account):
+                    continue
+                if not service.ready_to_query(account):
                     continue
                 due = account.get("next_attempt_at")
                 if due and time.time() < float(due):
@@ -239,6 +258,9 @@ class ConfigIn(BaseModel):
     wecom_app_aes_key: str | None = Field(default=None, max_length=64)
     wecom_allowed_users: str | None = Field(default=None, max_length=1000)
     wecom_admin_user: str | None = Field(default=None, max_length=100)
+    wecom_api_base: str | None = Field(default=None, max_length=300)
+    wecom_proxy: str | None = Field(default=None, max_length=300)
+    wecom_public_base: str | None = Field(default=None, max_length=300)
 
 
 class CredentialImportIn(BaseModel):
@@ -246,6 +268,131 @@ class CredentialImportIn(BaseModel):
     credential: str = Field(..., min_length=1, max_length=8000)
     phone: str = Field(default="", max_length=20)
     name: str = Field(default="", max_length=40)
+
+
+class CaptureRecentIn(BaseModel):
+    """抓包容器上报的「最近捕获」记录（只在内存里留存，不落盘）。"""
+
+    id: str = Field(default="", max_length=32)
+    host: str = Field(default="", max_length=120)
+    path: str = Field(default="", max_length=400)
+    size: int = Field(default=0, ge=0, le=10_000_000)
+    carrier: str = Field(default="mobile", pattern="^(mobile|unicom)$")
+    phone: str = Field(default="", max_length=20)
+    credential: str = Field(default="", max_length=8000)
+    imported: bool = False
+    note: str = Field(default="", max_length=200)
+
+
+# 最近捕获的登录请求：只放内存，重启即清空；凭证字段导入成功后立即丢弃。
+RECENT_CAPTURES: list[dict[str, Any]] = []
+RECENT_CAPTURE_LIMIT = 20
+
+
+def _recent_view(item: dict[str, Any]) -> dict[str, Any]:
+    phone = str(item.get("phone") or "")
+    return {
+        "id": item.get("id", ""),
+        "ts": item.get("ts", ""),
+        "host": item.get("host", ""),
+        "path": item.get("path", ""),
+        "size": int(item.get("size") or 0),
+        "carrier": item.get("carrier", "mobile"),
+        "phone": mask_phone(phone) if phone else "",
+        "imported": bool(item.get("imported")),
+        "has_credential": bool(item.get("credential")),
+        "note": item.get("note", ""),
+    }
+
+
+@app.post("/api/capture/recent")
+async def api_capture_recent(body: CaptureRecentIn,
+                             _token: None = Depends(require_token)) -> dict[str, Any]:
+    """抓包容器每次识别到登录请求就上报一条；同 id 覆盖更新。"""
+    capture_id = body.id or f"c{int(time.time() * 1000)}"
+    item = next((x for x in RECENT_CAPTURES if x.get("id") == capture_id), None)
+    if item is None:
+        item = {"id": capture_id, "ts": now_iso()}
+        RECENT_CAPTURES.insert(0, item)
+        del RECENT_CAPTURES[RECENT_CAPTURE_LIMIT:]
+    item.update(carrier=body.carrier, imported=body.imported)
+    if body.host:
+        item["host"] = body.host
+    if body.path:
+        item["path"] = body.path
+    if body.size:
+        item["size"] = body.size
+    if body.note:
+        item["note"] = body.note
+    elif body.imported:
+        item["note"] = ""
+    if body.phone:
+        item["phone"] = body.phone
+    if body.credential:
+        item["credential"] = body.credential
+    if body.imported:
+        # 导入成功后没必要再留着原始凭证。
+        item.pop("credential", None)
+    return {"ok": True, "id": capture_id}
+
+
+@app.get("/api/capture/recent")
+async def api_capture_recent_list(
+        _token: None = Depends(require_token)) -> dict[str, Any]:
+    return {"items": [_recent_view(x) for x in RECENT_CAPTURES[:10]]}
+
+
+@app.post("/api/capture/recent/{capture_id}/import")
+async def api_capture_recent_import(
+        capture_id: str,
+        _token: None = Depends(require_token)) -> dict[str, Any]:
+    """用暂存的捕获凭证重新导入一次（自动导入失败时的兜底按钮）。"""
+    item = next((x for x in RECENT_CAPTURES if x.get("id") == capture_id), None)
+    if not item:
+        raise HTTPException(status_code=404, detail="这条捕获已过期，请重新登录一次")
+    raw = str(item.get("credential") or "")
+    if not raw:
+        raise HTTPException(status_code=400, detail="这条捕获没有可导入的凭证（可能已经导入过了）")
+    try:
+        result, phone, _account_id = await _apply_credential_import(
+            str(item.get("carrier") or "mobile"), raw, "", "")
+    except CarrierError as err:
+        item["note"] = str(err)[:200]
+        raise HTTPException(status_code=400, detail=str(err)) from err
+    item.update(imported=True, phone=phone, note="")
+    item.pop("credential", None)
+    result["phone"] = phone
+    return result
+
+
+async def _apply_credential_import(carrier: str, raw: str, phone_hint: str,
+                                   name: str) -> tuple[dict[str, Any], str, str]:
+    """写入/更新一个 App 凭证，返回 (状态负载, 号码, 账号 id)。"""
+    try:
+        credential, phone = validate_credential(carrier, raw, phone_hint.strip())
+    except AuthExpired as err:
+        # 抓包内容不是有效 envelope 时给前端一句人话，而不是 500。
+        raise HTTPException(status_code=400, detail=str(err)) from err
+    existing = next((a for a in store.accounts()
+                     if a.get("carrier") == carrier and a.get("phone") == phone), None)
+    if existing:
+        store.update_account(existing["id"], credential=credential, phone=phone,
+                             name=name.strip() or existing.get("name") or "")
+        # A newly imported credential supersedes any previously renewed token.
+        store.set_account_token(existing, "")
+        existing["app_id"] = ""
+        existing["device_id"] = ""
+        account_id = existing["id"]
+    else:
+        account = store.add_account(
+            name=name or f"{LABELS[carrier]} {mask_phone(phone)}",
+            carrier=carrier, phone=phone, credential=credential)
+        account_id = account["id"]
+    store.event("credential_imported",
+                f"导入{LABELS[carrier]} App 登录凭证 {mask_phone(phone)}")
+    # 不要立刻 force 查询：手机端刚登录过，秒级再请求会被运营商判为频繁登录。
+    asyncio.create_task(_refresh_after_import(account_id))
+    return status_payload(), phone, account_id
 
 
 def validate_credential(carrier: str, raw: str, phone: str) -> tuple[str, str]:
@@ -296,14 +443,24 @@ async def api_add_account(body: AccountIn,
         raise HTTPException(status_code=400, detail="请填写 11 位手机号")
     elif body.carrier == "unicom" and credential:
         credential, phone = validate_credential("unicom", credential, phone)
-    if body.carrier != "mobile" and not body.password and not credential:
-        raise HTTPException(status_code=400, detail="联通/电信需要填写服务密码；联通也可导入 App 登录凭证")
+    # 电信走短信验证码登录、联通走 App 凭证导入，因此允许在还没有密码/凭证时先保存，
+    # 等登录材料就绪后再查询；否则一保存就会被问到“服务密码”而存不进去。
+    needs_login = body.carrier != "mobile" and not body.password and not credential
     account = store.add_account(
         name=body.name or f"{LABELS[body.carrier]} {mask_phone(phone)}",
         carrier=body.carrier, phone=phone, credential=credential,
         password=body.password, owner_name=body.owner_name.strip(),
         monthly_fee=body.monthly_fee, interval_minutes=body.interval_minutes)
     store.event("account_added", f"添加 {LABELS[body.carrier]} {mask_phone(phone)}")
+    if needs_login:
+        account.update(status="pending", fail_streak=0, last_error="",
+                       next_attempt_at=None)
+        store.save()
+        view = store.account_view(account)
+        view["message"] = ("已保存。请点该号码的「短信登录」输入验证码后查询"
+                           if body.carrier == "telecom"
+                           else "已保存。请点该号码的「App凭证」导入联通登录凭证后查询")
+        return view
     asyncio.create_task(refresh_account(account["id"], force=True))
     return store.account_view(account)
 
@@ -362,27 +519,8 @@ async def _refresh_after_import(account_id: str) -> None:
 async def api_import_credential(body: CredentialImportIn,
                                 _token: None = Depends(require_token)) -> dict[str, Any]:
     """Manual or automatic App credential import; update by carrier + phone."""
-    credential, phone = validate_credential(body.carrier, body.credential, body.phone.strip())
-    existing = next((a for a in store.accounts()
-                     if a.get("carrier") == body.carrier and a.get("phone") == phone), None)
-    if existing:
-        store.update_account(existing["id"], credential=credential, phone=phone,
-                             name=body.name.strip() or existing.get("name") or "")
-        # A newly imported credential supersedes any previously renewed token.
-        store.set_account_token(existing, "")
-        existing["app_id"] = ""
-        existing["device_id"] = ""
-        account_id = existing["id"]
-    else:
-        account = store.add_account(
-            name=body.name or f"{LABELS[body.carrier]} {mask_phone(phone)}",
-            carrier=body.carrier, phone=phone, credential=credential)
-        account_id = account["id"]
-    store.event("credential_imported",
-                f"导入{LABELS[body.carrier]} App 登录凭证 {mask_phone(phone)}")
-    # 不要立刻 force 查询：手机端刚登录过，秒级再请求会被运营商判为频繁登录。
-    asyncio.create_task(_refresh_after_import(account_id))
-    result = status_payload()
+    result, phone, _account_id = await _apply_credential_import(
+        body.carrier, body.credential, body.phone, body.name)
     result["phone"] = phone
     result["query_delay_seconds"] = settings.import_query_delay
     return result
@@ -494,6 +632,30 @@ async def api_config(body: ConfigIn,
         store.data["wecom_agent_id"] = agent_id
     if body.wecom_app_secret:
         store.set_wecom_app_secret(body.wecom_app_secret)
+    next_api_base = store.wecom_api_base()
+    if body.wecom_api_base is not None:
+        try:
+            next_api_base = normalize_api_base(body.wecom_api_base)
+        except ValueError as err:
+            raise HTTPException(status_code=400, detail=str(err)) from err
+    next_proxy = store.wecom_proxy()
+    if body.wecom_proxy is not None:
+        try:
+            next_proxy = normalize_proxy(body.wecom_proxy)
+        except ValueError as err:
+            raise HTTPException(status_code=400, detail=str(err)) from err
+    if next_proxy and next_api_base:
+        raise HTTPException(
+            status_code=400,
+            detail="「出站代理」和「API 中转地址」只能填一个：走现成代理就把中转地址清空",
+        )
+    store.data["wecom_api_base"] = next_api_base
+    store.set_wecom_proxy(next_proxy)
+    if body.wecom_public_base is not None:
+        public_base = body.wecom_public_base.strip().rstrip("/")
+        if public_base and not public_base.startswith(("http://", "https://")):
+            raise HTTPException(status_code=400, detail="公网访问前缀必须以 http:// 或 https:// 开头")
+        store.data["wecom_public_base"] = public_base
     aes_key = str(store.data.get("wecom_app_aes_key") or "")
     if aes_key and len(aes_key) != 43:
         raise HTTPException(status_code=400, detail="EncodingAESKey 应为 43 位字符")
@@ -580,6 +742,19 @@ async def wecom_callback(request: Request) -> PlainTextResponse:
     return PlainTextResponse("success")
 
 
+@app.post("/api/notifications/wecom/app/check")
+async def api_check_wecom_app(_token: None = Depends(require_token)) -> dict[str, str]:
+    """只验证凭证与出口 IP（拉一次 access_token），不发消息。"""
+    cfg = app_config(store)
+    if not (cfg.get("corp_id") and cfg.get("secret")):
+        raise HTTPException(status_code=400, detail="请先填写企业 ID（CorpID）和应用 Secret")
+    try:
+        info = await check_api(cfg)
+    except Exception as err:
+        raise HTTPException(status_code=400, detail=str(err)) from err
+    return {"message": f"接口连通，出口：{info['exit']}"}
+
+
 @app.post("/api/notifications/wecom/app/test")
 async def api_test_wecom_app(_token: None = Depends(require_token)) -> dict[str, str]:
     cfg = app_config(store)
@@ -588,10 +763,11 @@ async def api_test_wecom_app(_token: None = Depends(require_token)) -> dict[str,
     if not cfg["admin_user"]:
         raise HTTPException(status_code=400, detail="请先填写接收测试消息的成员 UserID")
     try:
-        await send_app_text(cfg, cfg["admin_user"], "话费监控企业微信应用已连接成功。\n发送“一键查询”或“余额不足”即可查询。")
+        await send_app_text(cfg, cfg["admin_user"],
+                            "话费监控企业微信应用已连接成功。\n发送“一键查询”或“余额不足”即可查询。")
     except Exception as err:
         raise HTTPException(status_code=400, detail=str(err)) from err
-    return {"message": "企业微信应用测试消息发送成功"}
+    return {"message": f"测试消息已发送（出口经 {api_base(cfg)}）"}
 
 
 @app.get("/api/balance")

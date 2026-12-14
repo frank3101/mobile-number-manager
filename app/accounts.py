@@ -35,6 +35,20 @@ class AccountService:
             value = 60
         return max(30, min(1440, value))
 
+    def ready_to_query(self, account: dict[str, Any]) -> bool:
+        """Whether the account already has the login material its carrier needs."""
+        carrier = account.get("carrier")
+        if carrier == "mobile":
+            return bool(self.store.account_credential(account))
+        if carrier == "unicom":
+            return bool(self.store.account_credential(account)
+                        or self.store.account_password(account)
+                        or self.store.account_token(account))
+        if carrier == "telecom":
+            return bool(self.store.account_password(account)
+                        or self.store.account_token(account))
+        return False
+
     def _unicom_data(self, account: dict[str, Any]) -> dict[str, Any]:
         data = {
             "phone": str(account.get("phone") or ""),

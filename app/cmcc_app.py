@@ -35,6 +35,9 @@ PATHS = {
 }
 USER_AGENT = "ChinaMobile/12.5.5 (iPhone; iOS 26.1; Scale/3.00)"
 SALT = "Leadeon/SecurityOrganization"
+# 真 autoLogin envelope 里一定带的登录参数；仅有 tel 的 JSON 视为残缺。
+IDENTITY_FIELDS = ("reqBody", "xk", "cv", "appVersion", "app_version", "deviceId")
+
 LOGIN_REQ_KEY = b"tVkdaRWRY0ZkV1Vr"
 LOGIN_RESP_KEY = b"RYV0hCV1lV25KYVJ"
 LOGIN_IV = b"VjFSQ1ZtVkQxRTlQ"
@@ -89,6 +92,51 @@ def _encrypt(plain: str, key: bytes, iv: bytes) -> str:
     return base64.b64encode(aes_cbc_encrypt(key, iv, plain)).decode()
 
 
+PHONE_FIELDS = ("tel", "phone", "phoneNum", "phonenum", "mobile", "msisdn",
+                "loginName", "userName", "account", "userAccount")
+_PHONE_RE = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
+
+
+def _normalize_phone(value: Any) -> str:
+    """把 158****8722 / +8615828138722 / 0086 158... 之类统一成 11 位号码。"""
+    digits = re.sub(r"\D", "", str(value if value is not None else ""))
+    if digits.startswith("0086"):
+        digits = digits[4:]
+    if digits.startswith("86") and len(digits) == 13:
+        digits = digits[2:]
+    return digits if re.fullmatch(r"1[3-9]\d{9}", digits) else ""
+
+
+def _phone_in_envelope(envelope: dict[str, Any], depth: int = 0) -> str:
+    """在 envelope 及其一层子对象里找真实手机号，找不到返回空串。"""
+    for field in PHONE_FIELDS:
+        phone = _normalize_phone(envelope.get(field))
+        if phone:
+            return phone
+    if depth >= 2:
+        return ""
+    for value in envelope.values():
+        if isinstance(value, dict):
+            phone = _phone_in_envelope(value, depth + 1)
+            if phone:
+                return phone
+    return ""
+
+
+def _envelope_shape(envelope: dict[str, Any]) -> str:
+    """脱敏结构摘要：只给字段名与号码长度/位数，用于定位新格式。"""
+    keys = ",".join(str(k) for k in list(envelope)[:8])
+    tel = envelope.get("tel")
+    if tel is None:
+        tel_shape = "no-tel"
+    else:
+        raw = str(tel)
+        digits = re.sub(r"\D", "", raw)
+        tel_shape = "tel=%d/%dd%s" % (
+            len(raw), len(digits), "/plus" if raw.strip().startswith("+") else "")
+    return "keys=[%s] %s" % (keys, tel_shape)
+
+
 def parse_credential(text: str) -> tuple[str, str]:
     """Accept the captured base64 autoLogin body or its decrypted JSON."""
     text = (text or "").strip()
@@ -103,13 +151,29 @@ def parse_credential(text: str) -> tuple[str, str]:
         envelope = json.loads(text)
     except ValueError as exc:
         raise AuthExpired("autoLogin 请求体不是有效 JSON") from exc
-    if not isinstance(envelope, dict) or not envelope.get("tel"):
-        raise AuthExpired("autoLogin 请求体缺少手机号")
-    return text, str(envelope["tel"]).strip()
+    if not isinstance(envelope, dict):
+        raise AuthExpired("autoLogin 请求体不是有效 JSON 对象")
+    # 新版 App 的号码字段不一定是顶层 tel，也可能带 +86/空格，或放在 reqBody 里，
+    # 因此逐个候选字段归一化后再判断。占位号（99999999999）仍会被挡掉。
+    tel = _phone_in_envelope(envelope)
+    if not tel:
+        raise AuthExpired(
+            "这条请求还没有真实手机号（App 预登录占位），请完成登录后重新打开 App 再抓 "
+            "[%s]" % _envelope_shape(envelope))
+    # 只有手机号的残缺 JSON 不是可用凭证，导入会把已有可用凭证覆盖坏。
+    if not any(k in envelope for k in IDENTITY_FIELDS):
+        raise AuthExpired("登录请求体不完整（缺少登录参数），请抓完整的 autoLogin 请求")
+    return text, tel
 
 
 def phone_of(envelope: str) -> str:
-    return str(json.loads(envelope)["tel"])
+    try:
+        parsed = json.loads(envelope)
+    except ValueError:
+        return ""
+    if not isinstance(parsed, dict):
+        return ""
+    return _phone_in_envelope(parsed) or str(parsed.get("tel") or "")
 
 
 def biz_envelope(envelope: str) -> str:

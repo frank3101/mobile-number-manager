@@ -46,6 +46,9 @@ class Store:
             "wecom_app_aes_key": "",
             "wecom_allowed_users": "",
             "wecom_admin_user": "",
+            "wecom_api_base": "",
+            "wecom_proxy": "",
+            "wecom_public_base": "",
             "notification_state": {},
             "snapshot": None,
             "status": "no_cookie",
@@ -242,6 +245,15 @@ class Store:
 
     def wecom_app_token(self) -> str:
         return self._decode_secret(self.data.get("wecom_app_token"))
+
+    def wecom_api_base(self) -> str:
+        return str(self.data.get("wecom_api_base") or "").strip()
+
+    def wecom_proxy(self) -> str:
+        return self._decode_secret(self.data.get("wecom_proxy"))
+
+    def set_wecom_proxy(self, value: str) -> None:
+        self.data["wecom_proxy"] = self._encode_secret(value.strip())
 
     def wecom_app_aes_key(self) -> str:
         return self._decode_secret(self.data.get("wecom_app_aes_key"))

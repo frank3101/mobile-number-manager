@@ -9,13 +9,15 @@ import secrets
 import time
 import xml.etree.ElementTree as ET
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 import aiohttp
 from cryptography.hazmat.primitives import padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
-API_BASE = "https://qyapi.weixin.qq.com/cgi-bin"
+DEFAULT_API_BASE = "https://qyapi.weixin.qq.com"
+# 出口 IP 不在「可信IP」时企业微信返回的错误码
+IP_DENIED_CODES = {60020, 60021}
 _TOKEN_CACHE: dict[str, tuple[str, float]] = {}
 _SEEN_MESSAGES: set[str] = set()
 
@@ -29,7 +31,96 @@ def app_config(store: Any) -> dict[str, str]:
         "aes_key": store.wecom_app_aes_key(),
         "allowed_users": str(store.data.get("wecom_allowed_users") or "").strip(),
         "admin_user": str(store.data.get("wecom_admin_user") or "").strip(),
+        "api_base": _safe_api_base(store.data.get("wecom_api_base")),
+        "proxy": _safe_proxy(store.wecom_proxy()),
     }
+
+
+def _safe_proxy(raw: Any) -> str:
+    try:
+        return normalize_proxy(str(raw or ""))
+    except ValueError:
+        return ""
+
+
+def _safe_api_base(raw: Any) -> str:
+    try:
+        return normalize_api_base(str(raw or ""))
+    except ValueError:
+        return ""
+
+
+def normalize_api_base(value: str) -> str:
+    """空值=直连官方；也可填云服务器中转，如 http://1.2.3.4/qyapi。"""
+    raw = (value or "").strip().rstrip("/")
+    if not raw:
+        return ""
+    if not raw.startswith(("http://", "https://")):
+        raise ValueError("API 代理地址必须以 http:// 或 https:// 开头")
+    return raw
+
+
+def normalize_proxy(value: str) -> str:
+    """正向代理（家里/云服务器上现成的 http 代理）。
+
+    支持 http://47.112.14.225（自动补 :80）、http://user:pass@host:port。
+    """
+    raw = (value or "").strip()
+    if not raw:
+        return ""
+    if "://" not in raw:
+        raw = "http://" + raw
+    parsed = urlsplit(raw)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError("出站代理只支持 http:// 代理（socks5 需要额外依赖，未启用）")
+    host = parsed.hostname
+    if not host:
+        raise ValueError("出站代理地址缺少主机，例如 http://47.112.14.225")
+    default_port = 443 if parsed.scheme == "https" else 80
+    port = parsed.port or default_port
+    auth = ""
+    if parsed.username:
+        auth = parsed.username + (":" + (parsed.password or "") if parsed.password else "") + "@"
+    return f"{parsed.scheme}://{auth}{host}:{port}"
+
+
+def mask_proxy(value: str) -> str:
+    """回传前端时隐藏代理密码。"""
+    raw = (value or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return "已配置"
+    if not parsed.hostname:
+        return "已配置"
+    if not parsed.username:
+        return raw
+    port = f":{parsed.port}" if parsed.port else ""
+    return f"{parsed.scheme}://{parsed.username}:***@{parsed.hostname}{port}"
+
+
+def exit_mode(cfg: dict[str, str]) -> str:
+    """出站方式：proxy=正向代理 / relay=中转地址 / direct=直连官方。"""
+    if str(cfg.get("proxy") or "").strip():
+        return "proxy"
+    if api_base(cfg) != DEFAULT_API_BASE:
+        return "relay"
+    return "direct"
+
+
+def exit_label(cfg: dict[str, str]) -> str:
+    mode = exit_mode(cfg)
+    if mode == "proxy":
+        return f"正向代理 {mask_proxy(cfg.get('proxy', ''))}"
+    if mode == "relay":
+        return f"中转 {api_base(cfg)}"
+    return "直连 qyapi.weixin.qq.com"
+
+
+def api_base(cfg: dict[str, str]) -> str:
+    return str(cfg.get("api_base") or "").rstrip("/") or DEFAULT_API_BASE
 
 
 def app_configured(store: Any) -> bool:
@@ -134,26 +225,53 @@ def format_low_balances(accounts: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
-async def _api_post(path: str, payload: dict[str, Any]) -> dict[str, Any]:
+async def _api_post(cfg: dict[str, str], path: str, payload: dict[str, Any]) -> dict[str, Any]:
     timeout = aiohttp.ClientTimeout(total=15)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
-        async with session.post(f"{API_BASE}{path}", json=payload) as response:
-            result = await response.json(content_type=None)
+    url = api_base(cfg) + path
+    proxy = str(cfg.get("proxy") or "").strip() or None
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.post(url, json=payload, proxy=proxy) as response:
+                result = await response.json(content_type=None)
+    except aiohttp.ClientHttpProxyError as err:
+        raise ValueError(
+            f"代理拒绝建立 HTTPS 隧道（HTTP {err.status}）：{mask_proxy(proxy or '')}"
+            "｜该端口上的服务很可能不是标准转发代理，请改填「API 代理地址」走云服务器中转"
+        ) from err
+    except aiohttp.ClientError as err:
+        if proxy:
+            raise ValueError(
+                f"出站代理不可用（{mask_proxy(proxy)}）：{err}"
+                "｜请确认代理端口已放行，且代理允许访问 qyapi.weixin.qq.com"
+            ) from err
+        raise ValueError(f"连不上企业微信接口（{api_base(cfg)}）：{err}") from err
     if not isinstance(result, dict):
         raise ValueError("企业微信接口返回无效")
     return result
 
 
+def _api_error(action: str, result: dict[str, Any]) -> ValueError:
+    code = result.get("errcode")
+    msg = str(result.get("errmsg") or code)
+    if code in IP_DENIED_CODES:
+        msg += ("｜出口 IP 不在「可信IP」内：请在应用设置里把「API 代理」填成云服务器中转地址"
+                "（如 http://云服务器IP/qyapi），并把该 IP 加进企业微信后台的「企业可信IP」")
+    return ValueError(f"{action}失败：{msg}")
+
+
 async def get_access_token(cfg: dict[str, str]) -> str:
     if not all(cfg.get(k) for k in ("corp_id", "secret")):
         raise ValueError("请先配置企业微信 CorpID 和应用 Secret")
-    cache_key = hashlib.sha256((cfg["corp_id"] + ":" + cfg["secret"]).encode()).hexdigest()
+    cache_key = hashlib.sha256(
+        (cfg["corp_id"] + ":" + cfg["secret"] + ":" + api_base(cfg)
+         + ":" + str(cfg.get("proxy") or "")).encode()).hexdigest()
     cached = _TOKEN_CACHE.get(cache_key)
     if cached and cached[1] > time.time() + 120:
         return cached[0]
-    result = await _api_post("/gettoken", {"corpid": cfg["corp_id"], "corpsecret": cfg["secret"]})
+    result = await _api_post(cfg, "/cgi-bin/gettoken",
+                             {"corpid": cfg["corp_id"], "corpsecret": cfg["secret"]})
     if result.get("errcode") != 0 or not result.get("access_token"):
-        raise ValueError(f"获取企业微信 access_token 失败：{result.get('errmsg') or result.get('errcode')}")
+        raise _api_error("获取企业微信 access_token", result)
     token = str(result["access_token"])
     _TOKEN_CACHE[cache_key] = (token, time.time() + int(result.get("expires_in") or 7200))
     return token
@@ -163,12 +281,25 @@ async def send_app_text(cfg: dict[str, str], user: str, content: str) -> None:
     if not cfg.get("agent_id"):
         raise ValueError("请先配置企业微信 AgentID")
     token = await get_access_token(cfg)
-    result = await _api_post("/message/send?" + urlencode({"access_token": token}), {
+    result = await _api_post(cfg, "/cgi-bin/message/send?" + urlencode({"access_token": token}), {
         "touser": user, "msgtype": "text", "agentid": int(cfg["agent_id"]),
         "text": {"content": content}, "safe": 0,
     })
     if result.get("errcode") != 0:
-        raise ValueError(f"企业微信消息发送失败：{result.get('errmsg') or result.get('errcode')}")
+        raise _api_error("企业微信消息发送", result)
+
+
+async def check_api(cfg: dict[str, str]) -> dict[str, Any]:
+    """拉一次 access_token，验证凭证与出口 IP 是否可用。"""
+    token = await get_access_token(cfg)
+    return {
+        "ok": True,
+        "api_base": api_base(cfg),
+        "proxy": mask_proxy(cfg.get("proxy") or ""),
+        "mode": exit_mode(cfg),
+        "exit": exit_label(cfg),
+        "token_masked": token[:6] + "…",
+    }
 
 
 def build_echo(cfg: dict[str, str], echostr: str) -> str:

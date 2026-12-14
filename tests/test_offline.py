@@ -121,7 +121,15 @@ def test_auto_capture_accepts_mobile_login_domains():
     # 非 10086.cn 域一律拒绝，避免抓到无关凭证
     assert extract_auto_login("evil.example.com", LOGIN_PATH, credential.encode()) is None
     assert extract_auto_login("not10086.cn", LOGIN_PATH, credential.encode()) is None
-    # 路径不含 autologin 的请求不当作登录凭证
+    # 新版 App（12.6+）的 LN 登录接口同样要能抓
+    assert extract_auto_login(LOGIN_HOST, "/biz-orange/LN/uamstatelogin/login",
+                              credential.encode()) == credential
+    assert extract_auto_login(LOGIN_HOST, "/biz-orange/LN/uamthreenetworklogin/login",
+                              credential.encode()) == credential
+    # 发短信接口不是凭证，不能误当登录体导入
+    assert extract_auto_login(LOGIN_HOST, "/biz-orange/LN/uamrandcode/sendMsgLoginNew",
+                              credential.encode()) is None
+    # 路径不含登录标识的请求不当作登录凭证
     assert extract_auto_login(LOGIN_HOST, "/other", credential.encode()) is None
     assert extract_auto_login(LOGIN_HOST, LOGIN_PATH, b"") is None
     assert extract_auto_login(LOGIN_HOST, LOGIN_PATH, b"short") is None
@@ -569,7 +577,7 @@ def test_wecom_app_secret_encrypted_and_access_token_cached(tmp_path, monkeypatc
     assert reloaded.wecom_app_secret() == "app-secret"
     calls = []
 
-    async def fake_api(path, payload):
+    async def fake_api(cfg, path, payload):
         calls.append((path, payload))
         return {"errcode": 0, "access_token": "cached-token", "expires_in": 7200}
 
@@ -583,6 +591,93 @@ def test_wecom_app_secret_encrypted_and_access_token_cached(tmp_path, monkeypatc
 
     asyncio.run(run())
     assert len(calls) == 1
+
+
+def test_wecom_relay_api_base_and_ip_denied_hint():
+    from app.wecom_app import (
+        DEFAULT_API_BASE, _api_error, api_base, normalize_api_base,
+    )
+
+    assert api_base({}) == DEFAULT_API_BASE
+    assert api_base({"api_base": ""}) == DEFAULT_API_BASE
+    relay = normalize_api_base("http://47.112.14.225/qyapi/")
+    assert relay == "http://47.112.14.225/qyapi"
+    assert api_base({"api_base": relay}).endswith("/qyapi")
+    assert normalize_api_base("") == ""
+    with pytest.raises(ValueError):
+        normalize_api_base("47.112.14.225/qyapi")
+    denied = str(_api_error("获取企业微信 access_token",
+                            {"errcode": 60020, "errmsg": "not allow to access from your ip"}))
+    assert "可信IP" in denied
+    other = str(_api_error("发送", {"errcode": 40013, "errmsg": "invalid corpid"}))
+    assert "可信IP" not in other
+
+
+def test_wecom_api_base_roundtrip_through_config(tmp_path, monkeypatch):
+    from app import main as main_module
+    from app.main import ConfigIn, api_config, status_payload
+    from app.store import Store
+
+    key = Fernet.generate_key().decode()
+    main_module.store = Store(tmp_path / "state.json", key)
+    main_module.service = None
+
+    asyncio.run(api_config(ConfigIn(wecom_api_base="http://47.112.14.225/qyapi",
+                                    wecom_public_base="http://47.112.14.225:8080/"), None))
+    payload = status_payload()
+    assert payload["wecom_api_base"] == "http://47.112.14.225/qyapi"
+    assert payload["wecom_api_base_effective"] == "http://47.112.14.225/qyapi"
+    assert payload["wecom_public_base"] == "http://47.112.14.225:8080"
+
+    with pytest.raises(Exception):
+        asyncio.run(api_config(ConfigIn(wecom_api_base="ftp://bad"), None))
+
+
+def test_wecom_proxy_normalize_mask_and_mutual_exclusion(tmp_path, monkeypatch):
+    from app import main as main_module
+    from app.main import ConfigIn, api_config, status_payload
+    from app.store import Store
+    from app.wecom_app import exit_label, exit_mode, mask_proxy, normalize_proxy
+
+    # 不写端口 = 80，正是「微信代理只写 IP」的场景
+    assert normalize_proxy("47.112.14.225") == "http://47.112.14.225:80"
+    assert normalize_proxy("http://47.112.14.225/") == "http://47.112.14.225:80"
+    assert normalize_proxy("http://u:p@47.112.14.225:3128") == "http://u:p@47.112.14.225:3128"
+    assert normalize_proxy("") == ""
+    with pytest.raises(ValueError):
+        normalize_proxy("socks5://47.112.14.225:1080")
+    with pytest.raises(ValueError):
+        normalize_proxy("http://")
+
+    masked = mask_proxy("http://u:secret@47.112.14.225:3128")
+    assert masked == "http://u:***@47.112.14.225:3128"
+    assert "secret" not in masked
+    assert mask_proxy("") == ""
+
+    assert exit_mode({}) == "direct"
+    assert exit_mode({"proxy": "http://1.2.3.4:80"}) == "proxy"
+    assert exit_mode({"api_base": "http://1.2.3.4/qyapi"}) == "relay"
+    assert "正向代理" in exit_label({"proxy": "http://1.2.3.4:80"})
+
+    key = Fernet.generate_key().decode()
+    main_module.store = Store(tmp_path / "state.json", key)
+    main_module.service = None
+
+    asyncio.run(api_config(ConfigIn(wecom_proxy="http://47.112.14.225"), None))
+    payload = status_payload()
+    assert payload["wecom_proxy"] == "http://47.112.14.225:80"
+    assert payload["wecom_proxy_set"] is True
+    assert payload["wecom_exit_mode"] == "proxy"
+    # 落盘是加密的，重启后仍能还原
+    reloaded = Store(tmp_path / "state.json", key)
+    assert reloaded.data["wecom_proxy"].startswith("enc:")
+    assert reloaded.wecom_proxy() == "http://47.112.14.225:80"
+
+    # 同时填代理与中转地址要被拒，且不落脏数据
+    with pytest.raises(Exception):
+        asyncio.run(api_config(ConfigIn(wecom_api_base="http://47.112.14.225/qyapi"), None))
+    assert status_payload()["wecom_proxy"] == "http://47.112.14.225:80"
+    assert status_payload()["wecom_api_base"] == ""
 
 
 def test_capture_helper_ports_and_cert_discovery(tmp_path, monkeypatch):
@@ -654,3 +749,260 @@ def test_connect_stage_error_classification():
     assert _connect_stage_error(aiohttp.ClientConnectorError(None, OSError("refused")))
     assert not _connect_stage_error(TimeoutError("read timeout"))
     assert not _connect_stage_error(aiohttp.ServerDisconnectedError())
+
+
+def test_add_telecom_account_without_password_is_allowed(tmp_path, monkeypatch):
+    """电信走短信验证码登录：没有服务密码也必须能保存，而不是弹“需要填写服务密码”。"""
+    import app.main as main
+    from app.main import AccountIn, api_add_account
+
+    store = Store(tmp_path / "state.json")
+    service = AccountService(store, timeout=10)
+    monkeypatch.setattr(main, "store", store, raising=False)
+    monkeypatch.setattr(main, "service", service, raising=False)
+    monkeypatch.setattr(main, "account_locks", {}, raising=False)
+    scheduled = []
+
+    async def fake_refresh(account_id, force=False):
+        scheduled.append(account_id)
+
+    monkeypatch.setattr(main, "refresh_account", fake_refresh)
+
+    async def go():
+        return await api_add_account(AccountIn(
+            name="B10", carrier="telecom", phone="17359972827",
+            monthly_fee=59, owner_name=""), _token=None)
+
+    view = asyncio.run(go())
+    assert view["phone"] == "17359972827"
+    assert view["status"] == "pending"
+    assert view["monthly_fee"] == 59
+    assert "短信登录" in view["message"]
+    assert scheduled == []  # 没有登录材料就不发查询，避免直接被记成凭证失效
+    assert len(store.accounts()) == 1
+
+
+def test_ready_to_query_needs_login_material(tmp_path):
+    store = Store(tmp_path / "state.json")
+    service = AccountService(store, 10)
+    telecom = store.add_account(name="T", carrier="telecom", phone="17300002827")
+    assert not service.ready_to_query(telecom)
+    store.set_account_token(telecom, "tok")
+    assert service.ready_to_query(telecom)
+    unicom = store.add_account(name="U", carrier="unicom", phone="13000000000")
+    assert not service.ready_to_query(unicom)
+    store.set_account_credential(unicom, '{"token_online":"x","desmobile":"13000000000"}')
+    assert service.ready_to_query(unicom)
+
+
+def test_auto_capture_import_uses_set_semantics_and_dedupes(monkeypatch):
+    """回归：_import 曾用 self.imported[...] = True 赋值 set，成功导入后抛
+    TypeError('set' object does not support item assignment)，抓包随即失效。"""
+    from tools import auto_login_capture as cap
+
+    logs: list[tuple[str, str]] = []
+    monkeypatch.setattr(cap, "ctx", SimpleNamespace(log=SimpleNamespace(
+        info=lambda msg: logs.append(("info", msg)),
+        warn=lambda msg: logs.append(("warn", msg)))), raising=False)
+
+    class Resp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self):
+            return b'{"phone": "13000000000"}'
+
+    calls: list[str] = []
+
+    def fake_urlopen(req, timeout=20):
+        calls.append(req.full_url)
+        return Resp()
+
+    monkeypatch.setattr(cap.urllib.request, "urlopen", fake_urlopen)
+
+    importer = cap.AutoLoginImporter()
+    importer._import("mobile", "x" * 120)
+    importer._import("mobile", "x" * 120)
+
+    assert calls == [cap.SERVICE_URL]          # 同号码第二次不再重复导入
+    assert "mobile:13000000000" in importer.imported
+    assert any("imported successfully" in msg for _lvl, msg in logs)
+
+
+def test_capture_body_survives_bogus_gzip_header():
+    """回归：移动登录请求头声明 Content-Encoding: gzip，但正文是明文 JSON。
+
+    mitmproxy 的 `.content` 会强制解压并抛 ValueError('Decompression failed')，
+    曾让每次登录都被 `capture hook error` 吞掉，表现为“又没抓到包”。
+    `_body()` 必须退回原始字节，并让登录体仍能被识别。
+    """
+    from tools import auto_login_capture as cap
+
+    class _LyingGzip:
+        def __init__(self, raw: bytes) -> None:
+            self.raw_content = raw
+
+        @property
+        def content(self) -> bytes:
+            raise ValueError("Decompression failed: incorrect header check")
+
+        def get_content(self, strict: bool = True) -> bytes:
+            if strict:
+                raise ValueError("Decompression failed: incorrect header check")
+            return self.raw_content
+
+    body = ('{"device":"' + "x" * 200 + '"}').encode()
+    msg = _LyingGzip(body)
+
+    with pytest.raises(ValueError):
+        _ = msg.content
+    assert cap._body(msg) == body
+    assert cap.extract_auto_login(
+        cap.LOGIN_HOST, "/biz-orange/LN/uamstatelogin/login", cap._body(msg)
+    ) == body.decode("utf-8")
+
+
+def test_capture_recent_report_and_retry_import(tmp_path, monkeypatch):
+    """「最近捕获」：抓包容器上报 → 面板能看到 → 点导入后凭证入库并丢弃原文。"""
+    import app.main as main
+    from app.main import (
+        CaptureRecentIn, api_capture_recent, api_capture_recent_import,
+        api_capture_recent_list,
+    )
+
+    store = Store(tmp_path / "state.json")
+    service = AccountService(store, timeout=10)
+    monkeypatch.setattr(main, "store", store, raising=False)
+    monkeypatch.setattr(main, "service", service, raising=False)
+    monkeypatch.setattr(main, "RECENT_CAPTURES", [], raising=False)
+    monkeypatch.setattr(main, "account_locks", {}, raising=False)
+    scheduled: list[str] = []
+
+    async def fake_after_import(account_id):
+        scheduled.append(account_id)
+
+    monkeypatch.setattr(main, "_refresh_after_import", fake_after_import, raising=False)
+
+    body = json.dumps({"tel": "13800001111", "reqBody": {}}, ensure_ascii=False)
+
+    async def go():
+        await api_capture_recent(CaptureRecentIn(
+            id="cap1", host="client.app.coc.10086.cn",
+            path="/biz-orange/LN/uamrandcodelogin/autoLogin",
+            size=len(body.encode()), carrier="mobile", credential=body), _token=None)
+        listed = await api_capture_recent_list(_token=None)
+        assert listed["items"][0]["has_credential"] is True
+        assert listed["items"][0]["imported"] is False
+        assert "credential" not in listed["items"][0]   # 列表接口不能回传原文
+        result = await api_capture_recent_import("cap1", _token=None)
+        await asyncio.sleep(0)   # 让延迟查询任务真正被调度一次
+        after = await api_capture_recent_list(_token=None)
+        return result, after
+
+    result, after = asyncio.run(go())
+    assert result["phone"] == "13800001111"
+    assert after["items"][0]["imported"] is True
+    assert after["items"][0]["has_credential"] is False
+    assert after["items"][0]["phone"] == "138****1111"
+    assert [a["phone"] for a in store.accounts()] == ["13800001111"]
+    assert len(scheduled) == 1
+
+    async def again():
+        with pytest.raises(Exception):
+            await api_capture_recent_import("cap1", _token=None)
+
+    asyncio.run(again())
+
+
+def test_parse_credential_rejects_placeholder_phone():
+    """预登录占位号码（99999999999/空）不能当凭证：否则会建出假账号。
+
+    12-14 15:42 现场：uamstatelogin/login 的请求体 tel=99999999999，
+    被当成凭证导入，列表里冒出一个「中国移动 999****9999」。
+    """
+    import re
+
+    for tel in ("99999999999", "", "12345", "1999999999abc"):
+        body = json.dumps({"tel": tel, "reqBody": {}}, ensure_ascii=False)
+        with pytest.raises(AuthExpired):
+            parse_credential(body)
+    # 正常 11 位号码仍然通过，带 86 前缀也能纠正
+    ok, phone = parse_credential(json.dumps({"tel": "15828138722", "xk": "k"}))
+    assert phone == "15828138722"
+    ok2, phone2 = parse_credential(json.dumps({"tel": "8615828138722", "xk": "k"}))
+    assert phone2 == "15828138722"
+    assert re.fullmatch(r"1[3-9]\d{9}", phone2)
+
+
+def test_capture_unknown_phone_does_not_swallow_later_imports(monkeypatch):
+    """未知号码的两条捕获不能因为去重键都是「移动:」而互相吞掉。"""
+    from tools import auto_login_capture as cap
+
+    calls: list[dict] = []
+
+    class Resp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self):
+            return b'{"phone": ""}'
+
+    def fake_urlopen(req, timeout=20):
+        calls.append(json.loads(req.data.decode("utf-8")))
+        return Resp()
+
+    monkeypatch.setattr(cap.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(cap, "ctx", SimpleNamespace(log=SimpleNamespace(
+        info=lambda *a, **k: None, warn=lambda *a, **k: None)), raising=False)
+
+    importer = cap.AutoLoginImporter()
+    importer._import("mobile", "x" * 120, capture_id="cap1")
+    importer._import("mobile", "x" * 120, capture_id="cap2")
+
+    imports = [c for c in calls if c.get("channel") == "app"]
+    assert len(imports) == 2   # 两次都真的尝试导入了，没有被去重吞掉
+
+
+def test_parse_credential_rejects_bare_tel_json():
+    """只有 tel 的残缺 JSON 不能覆盖已有凭证。
+
+    12-14 15:48 事故：验证接口时用 {"tel":"15828138722"} 调导入，
+    校验通过后把 B06 的真实 autoLogin 凭证覆盖成这句 JSON，查询随即
+    `protocol_drift 响应解密失败`。真 envelope 一定带 xk/cv/reqBody 之类。
+    """
+    with pytest.raises(AuthExpired):
+        parse_credential(json.dumps({"tel": "15828138722"}))
+    # 带任一登录参数即可通过（真抓包体与单测 envelope 都满足）
+    ok, phone = parse_credential(json.dumps({"tel": "15828138722", "xk": "k"}))
+    assert phone == "15828138722" and ok
+
+
+def test_parse_credential_accepts_plus86_and_nested_phone():
+    """新版登录体的号码可能带 +86/空格，或放在 reqBody 里；都要能认出来。"""
+    for tel in ("+8615828138722", "0086 15828138722", "86-15828138722"):
+        _text, phone = parse_credential(
+            json.dumps({"tel": tel, "xk": "k"}, ensure_ascii=False))
+        assert phone == "15828138722"
+    nested = {"device": "x", "reqBody": {"tel": "15828138722"}, "xk": "k"}
+    _text, phone = parse_credential(json.dumps(nested, ensure_ascii=False))
+    assert phone == "15828138722"
+    # 占位号仍必须被拒
+    with pytest.raises(AuthExpired):
+        parse_credential(json.dumps({"tel": "99999999999", "xk": "k"}))
+
+
+def test_capture_reads_phone_from_login_response():
+    """请求体没有真实号码时，从登录响应里带 tel/phone 字段取号码。"""
+    from tools import auto_login_capture as cap
+
+    resp = json.dumps({"code": "0000", "loginInfo": {"userTel": "15828138722"}}).encode()
+    assert cap._phone_in_json(resp) == "15828138722"
+    assert cap._phone_in_bytes(b'{"tel":"+8615828138722"}') == "15828138722"
+    # 响应里只有无关数字时不能乱认
+    assert cap._phone_in_json(b'{"ad":"13800000000"}') == ""
