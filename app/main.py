@@ -28,9 +28,9 @@ from .store import Store
 from .wecom_app import (
     DEFAULT_API_BASE, allowed_user, api_base, app_config, app_configured,
     build_echo, check_api, command_for_content, decrypt_message, exit_label,
-    exit_mode, format_balances, format_low_balances, mask_proxy,
-    normalize_api_base, normalize_proxy, parse_callback_xml, send_app_text,
-    verify_signature,
+    exit_mode, format_balances, format_low_balances, is_private_base,
+    mask_proxy, normalize_api_base, normalize_proxy, parse_callback_xml,
+    send_app_text, verify_signature,
 )
 
 STATIC = Path(__file__).parent / "static"
@@ -653,8 +653,17 @@ async def api_config(body: ConfigIn,
     store.set_wecom_proxy(next_proxy)
     if body.wecom_public_base is not None:
         public_base = body.wecom_public_base.strip().rstrip("/")
+        for suffix in ("/api/wecom/callback", "/wecom/callback"):
+            if public_base.lower().endswith(suffix):
+                public_base = public_base[: -len(suffix)].rstrip("/")
+                break
         if public_base and not public_base.startswith(("http://", "https://")):
-            raise HTTPException(status_code=400, detail="公网访问前缀必须以 http:// 或 https:// 开头")
+            raise HTTPException(status_code=400, detail="回调地址必须以 http:// 或 https:// 开头")
+        if public_base and is_private_base(public_base):
+            raise HTTPException(
+                status_code=400,
+                detail="回调地址不能是局域网/本机地址（企业微信服务器访问不到），请填 Lucky 的外网域名",
+            )
         store.data["wecom_public_base"] = public_base
     aes_key = str(store.data.get("wecom_app_aes_key") or "")
     if aes_key and len(aes_key) != 43:
@@ -691,6 +700,7 @@ async def _handle_wecom_command(cfg: dict[str, str], user: str, command: str) ->
 
 
 @app.get("/api/wecom/callback")
+@app.get("/wecom/callback")
 async def wecom_callback_verify(request: Request) -> PlainTextResponse:
     cfg = app_config(store)
     if not app_configured(store):
@@ -710,6 +720,7 @@ async def wecom_callback_verify(request: Request) -> PlainTextResponse:
 
 
 @app.post("/api/wecom/callback")
+@app.post("/wecom/callback")
 async def wecom_callback(request: Request) -> PlainTextResponse:
     cfg = app_config(store)
     if not app_configured(store):

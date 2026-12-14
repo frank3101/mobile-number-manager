@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import ipaddress
 import struct
 import secrets
 import time
@@ -84,6 +85,17 @@ def normalize_proxy(value: str) -> str:
     return f"{parsed.scheme}://{auth}{host}:{port}"
 
 
+def is_private_base(url: str) -> bool:
+    """局域网 / 本机地址（企业微信服务器访问不到，不能当回调前缀）。"""
+    host = (urlsplit(url).hostname or "").strip().lower()
+    if not host or host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_private or ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def mask_proxy(value: str) -> str:
     """回传前端时隐藏代理密码。"""
     raw = (value or "").strip()
@@ -115,7 +127,7 @@ def exit_label(cfg: dict[str, str]) -> str:
     if mode == "proxy":
         return f"正向代理 {mask_proxy(cfg.get('proxy', ''))}"
     if mode == "relay":
-        return f"中转 {api_base(cfg)}"
+        return f"经服务器 {api_base(cfg)}"
     return "直连 qyapi.weixin.qq.com"
 
 

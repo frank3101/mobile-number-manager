@@ -633,6 +633,34 @@ def test_wecom_api_base_roundtrip_through_config(tmp_path, monkeypatch):
         asyncio.run(api_config(ConfigIn(wecom_api_base="ftp://bad"), None))
 
 
+def test_wecom_callback_url_lan_rejected_and_suffix_stripped(tmp_path, monkeypatch):
+    from app import main as main_module
+    from app.main import ConfigIn, api_config, status_payload
+    from app.store import Store
+    from app.wecom_app import is_private_base
+
+    assert is_private_base("http://192.168.31.200:10086")
+    assert is_private_base("http://10.0.0.5:10086")
+    assert is_private_base("http://localhost:10086")
+    assert not is_private_base("https://mobilie.cyx828.top:8888")
+    assert not is_private_base("http://47.112.14.225")
+
+    key = Fernet.generate_key().decode()
+    main_module.store = Store(tmp_path / "state.json", key)
+    main_module.service = None
+    with pytest.raises(Exception) as err:
+        asyncio.run(api_config(ConfigIn(wecom_public_base="http://192.168.31.200:10086"), None))
+    assert "局域网" in str(err.value)
+
+    # 用户直接贴完整回调地址也能保存（后端去掉后缀只留前缀）
+    asyncio.run(api_config(ConfigIn(
+        wecom_public_base="https://mobilie.cyx828.top:8888/api/wecom/callback"), None))
+    assert status_payload()["wecom_public_base"] == "https://mobilie.cyx828.top:8888"
+    # 两种回调路径都注册了路由（Lucky 规则写 /wecom/callback 也行）
+    paths = {getattr(r, "path", "") for r in main_module.app.routes}
+    assert {"/api/wecom/callback", "/wecom/callback"} <= paths
+
+
 def test_wecom_proxy_normalize_mask_and_mutual_exclusion(tmp_path, monkeypatch):
     from app import main as main_module
     from app.main import ConfigIn, api_config, status_payload

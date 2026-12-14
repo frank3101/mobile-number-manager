@@ -98,32 +98,33 @@ header{border-bottom:1px solid var(--line);background:#101113dd;backdrop-filter:
     <div class="modal-head"><h2 id="wecomTitle">企业微信互通</h2><button class="modal-close" data-close="wecomModal" aria-label="关闭">×</button></div>
     <section class="card">
       <div class="hint" id="wecomOverview" style="margin-bottom:10px">正在读取配置…</div>
-      <h3 style="margin-top:0">第 1 步 · 应用凭证</h3>
+      <h3 style="margin-top:0">① 服务器地址 · 回调地址</h3>
+      <label for="wecomApiBase">服务器地址</label><input id="wecomApiBase" autocomplete="off" placeholder="如 http://47.112.14.225（照原样保存，不加后缀）">
+      <div class="hint">填云服务器地址（就是你 80 端口上那个微信代理，如 <b>http://47.112.14.225</b>）。企微 API 从这台服务器出去，把 IP 填进后台「企业可信IP」即可。当前出口：<b id="wecomExitNow">--</b></div>
+      <label for="callbackUrl">回调地址</label>
+      <div class="settings-row"><div><input id="callbackUrl" autocomplete="off" placeholder="https://你的Lucky域名:端口/api/wecom/callback"></div><div style="max-width:120px"><button id="copyCallback">复制</button></div></div>
+      <div class="hint">填 Lucky 反代访问本项目的<b>外网域名 + 后缀</b>，企业微信后台「接收消息」的 URL 填它。例：<b>https://mobilie.cyx828.top:8888/api/wecom/callback</b>。不能填 192.168.x.x / 10.x 这类局域网地址（企微服务器访问不到），Lucky 转发时保留路径即可。</div>
+      <div class="gold-line"></div>
+      <h3>② 应用凭证</h3>
       <div class="settings-row"><div><label for="wecomCorpId">企业 ID（CorpID）</label><input id="wecomCorpId" placeholder="ww..."></div><div><label for="wecomAgentId">应用 AgentID</label><input id="wecomAgentId" inputmode="numeric" placeholder="1000002"></div></div>
       <label for="wecomAppSecret">应用 Secret</label><input id="wecomAppSecret" type="password" autocomplete="new-password" placeholder="留空表示不修改已保存的 Secret">
-      <div class="gold-line"></div>
-      <h3>第 2 步 · 接收消息（回调）</h3>
       <div class="settings-row"><div><label for="wecomAppToken">回调 Token</label><input id="wecomAppToken" autocomplete="off"></div><div><label for="wecomAppAesKey">EncodingAESKey</label><input id="wecomAppAesKey" autocomplete="off" placeholder="43 位"></div></div>
-      <label for="wecomPublicBase">公网访问前缀（选填）</label><input id="wecomPublicBase" placeholder="http://47.112.14.225:8080">
-      <label>填到企业微信后台的 URL</label>
-      <div class="settings-row"><div><input id="callbackUrl" readonly></div><div style="max-width:120px"><button id="copyCallback">复制</button></div></div>
-      <div class="hint">企业微信支持任意端口，非 80 端口要在 URL 里带端口号。回调走 Lucky，填 Lucky 对外的域名和端口；云服务器只负责下面的出站 API，不出现在回调地址里。</div>
-      <div class="gold-line"></div>
-      <h3>第 3 步 · 出口 IP（可信IP）</h3>
-      <label for="wecomProxy">出站代理（推荐，二选一）</label><input id="wecomProxy" autocomplete="off" placeholder="http://47.112.14.225 或 http://user:pass@47.112.14.225:80">
-      <div class="hint">把你云服务器上现成的转发代理填在这里，企业微信请求就从这台机器出去。不写端口默认 <b>80</b>，有账号密码写成 <b>http://账号:密码@IP:端口</b>。清空表示不用代理。</div>
-      <label for="wecomApiBase">API 中转地址（备选，与上面互斥）</label><input id="wecomApiBase" placeholder="留空=直连 qyapi.weixin.qq.com">
-      <div class="hint">只在代理不是标准 HTTP 转发代理时才用：填中转服务的地址，如 <b>http://47.112.14.225:8080/qyapi</b>；填了它就不要填上面的代理。当前出口：<b id="wecomExitNow">--</b></div>
-      <div class="gold-line"></div>
-      <h3>第 4 步 · 成员与通知</h3>
       <label for="wecomAdminUser">接收测试消息的成员 UserID</label><input id="wecomAdminUser" placeholder="企业微信成员账号，如 zhangsan">
-      <label for="wecomAllowedUsers">允许查询的成员 UserID（可选）</label><input id="wecomAllowedUsers" placeholder="多个用逗号分隔；留空表示应用可见成员均可查询">
-      <div class="gold-line"></div>
-      <label for="wecomWebhook">群机器人 Webhook（可选，与上面互不影响）</label><textarea id="wecomWebhook" placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..." style="min-height:52px"></textarea>
-      <label class="check"><input type="checkbox" id="wecomEnabled"> 启用欠费与掉线通知</label>
-      <div class="settings-row"><div><label for="warningMonths">余额预警月数</label><input id="warningMonths" type="number" min="0" max="12"></div><div><label for="cooldownHours">同类通知冷却（小时）</label><input id="cooldownHours" type="number" min="1" max="168"></div></div>
-      <div class="actions"><button class="primary" id="saveWecom">保存企微配置</button><button id="checkWecomApp">检测连通</button><button id="testWecomApp">发送测试消息</button><button class="ghost" id="testNotify">测试机器人</button></div>
+      <div class="actions"><button class="primary" id="saveWecom">保存并应用</button><button id="checkWecomApp">检测连通</button><button id="testWecomApp">发送测试消息</button></div>
       <div class="form-msg" id="wecomMsg"></div>
+      <details style="margin-top:14px">
+        <summary style="cursor:pointer;font-weight:600">高级设置（一般不用改）</summary>
+        <div style="margin-top:10px">
+          <label for="wecomAllowedUsers">允许查询的成员 UserID（可选）</label><input id="wecomAllowedUsers" placeholder="多个用逗号分隔；留空表示应用可见成员均可查询">
+          <label for="wecomProxy">出站代理（一般留空）</label><input id="wecomProxy" autocomplete="off" placeholder="http://user:pass@47.112.14.225:3128">
+          <div class="hint">只有当上面「服务器地址」是一个 HTTP 转发代理（而不是反代 /cgi-bin 的微信代理）时才填；普通情况留空，只填服务器地址即可。</div>
+          <div class="gold-line"></div>
+          <label for="wecomWebhook">群机器人 Webhook（可选，与上面互不影响）</label><textarea id="wecomWebhook" placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..." style="min-height:52px"></textarea>
+          <label class="check"><input type="checkbox" id="wecomEnabled"> 启用欠费与掉线通知</label>
+          <div class="settings-row"><div><label for="warningMonths">余额预警月数</label><input id="warningMonths" type="number" min="0" max="12"></div><div><label for="cooldownHours">同类通知冷却（小时）</label><input id="cooldownHours" type="number" min="1" max="168"></div></div>
+          <div class="actions"><button class="ghost" id="testNotify">测试机器人</button></div>
+        </div>
+      </details>
     </section>
   </div>
 </div>
@@ -182,7 +183,10 @@ function toast(msg,kind){const t=$('toast');if(!t)return;t.innerHTML=msg;t.class
 async function loadEvents(){try{const es=await api('/api/events')||[];$('events').innerHTML=es.slice(0,12).map(e=>`<div class="event ${e.level==='warning'?'warning':''}"><b>${esc(time(e.ts))}</b><span>${esc(e.event)} · ${esc(e.detail)}</span></div>`).join('')||'<div class="empty">暂无事件</div>';const imps=es.filter(e=>e.event==='credential_imported');if(importSeen===null){importSeen=new Set(imps.map(e=>e.ts));}else{imps.filter(e=>!importSeen.has(e.ts)).forEach(e=>{importSeen.add(e.ts);toast('✅ '+esc(e.detail)+'，已保存');});}}catch{}}
 function reset(){$('accountId').value='';$('name').value='';$('ownerName').value='';$('phone').value='';$('monthlyFee').value='';$('accountInterval').value='';$('credential').value='';$('formTitle').textContent='添加号码';$('msg').textContent='';$('msg').className='form-msg';updateAuth();}
 function fillSettings(){if(document.activeElement!==$('globalInterval'))$('globalInterval').value=state.interval_minutes||60;if(document.activeElement!==$('globalProxy'))$('globalProxy').value=state.proxy||'';}
-function fillAppSettings(){$('wecomCorpId').value=state.wecom_corp_id||'';$('wecomAgentId').value=state.wecom_agent_id||'';$('wecomAppSecret').value='';$('wecomAppToken').value='';$('wecomAppAesKey').value='';$('wecomAdminUser').value=state.wecom_admin_user||'';$('wecomAllowedUsers').value=state.wecom_allowed_users||'';if(document.activeElement!==$('wecomWebhook'))$('wecomWebhook').value='';if(document.activeElement!==$('wecomApiBase'))$('wecomApiBase').value=state.wecom_api_base||'';if(document.activeElement!==$('wecomProxy'))$('wecomProxy').value=state.wecom_proxy||'';if(document.activeElement!==$('wecomPublicBase'))$('wecomPublicBase').value=state.wecom_public_base||'';$('wecomEnabled').checked=!!state.wecom_enabled;$('warningMonths').value=state.wecom_warning_months??1;$('cooldownHours').value=state.wecom_cooldown_hours??6;$('callbackUrl').value=(($('wecomPublicBase').value||location.origin).replace(/\/+$/,''))+state.wecom_callback_path;$('wecomExitNow').textContent=state.wecom_exit_label||'--';$('wecomOverview').innerHTML=state.wecom_app_configured?'应用已配置 · 出口 <b>'+esc(state.wecom_exit_label||'--')+'</b>'+(state.wecom_configured?' · 群机器人已配置':' · 群机器人未配置'):'应用未完整配置：填好 CorpID / AgentID / Secret / Token / EncodingAESKey 后点「保存企微配置」。';$('wecomMsg').textContent='';$('wecomMsg').className='form-msg';}
+function isLanHost(h){return /^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(h||'');}
+function callbackFromState(){const base=(state.wecom_public_base||(isLanHost(location.hostname)?'':location.origin)||'').replace(/\/+$/,'');return base?base+(state.wecom_callback_path||'/api/wecom/callback'):'';}
+function baseFromCallback(v){let u=(v||'').trim().replace(/\/+$/,'');if(!u)return '';return u.replace(/\/api\/wecom\/callback$/i,'').replace(/\/wecom\/callback$/i,'');}
+function fillAppSettings(){$('wecomCorpId').value=state.wecom_corp_id||'';$('wecomAgentId').value=state.wecom_agent_id||'';$('wecomAppSecret').value='';$('wecomAppToken').value='';$('wecomAppAesKey').value='';$('wecomAdminUser').value=state.wecom_admin_user||'';$('wecomAllowedUsers').value=state.wecom_allowed_users||'';if(document.activeElement!==$('wecomWebhook'))$('wecomWebhook').value='';if(document.activeElement!==$('wecomApiBase'))$('wecomApiBase').value=state.wecom_api_base||'';if(document.activeElement!==$('wecomProxy'))$('wecomProxy').value=state.wecom_proxy||'';$('wecomEnabled').checked=!!state.wecom_enabled;$('warningMonths').value=state.wecom_warning_months??1;$('cooldownHours').value=state.wecom_cooldown_hours??6;if(document.activeElement!==$('callbackUrl'))$('callbackUrl').value=callbackFromState();$('wecomExitNow').textContent=state.wecom_exit_label||'--';$('wecomOverview').innerHTML=state.wecom_app_configured?'应用已配置 · 出口 <b>'+esc(state.wecom_exit_label||'--')+'</b>'+(state.wecom_configured?' · 群机器人已配置':' · 群机器人未配置'):'应用未完整配置：填好服务器地址、回调地址和凭证后点「保存并应用」。';$('wecomMsg').textContent='';$('wecomMsg').className='form-msg';}
 function openModal(id){$(id).classList.add('open');document.body.style.overflow='hidden';setTimeout(()=>$(id).querySelector('input:not([type=hidden]),select,textarea,button')?.focus(),50);}
 function closeModal(id){$(id).classList.remove('open');if(id==='captureModal')stopCaptureWatch();if(!document.querySelector('.modal.open'))document.body.style.overflow='';}
 function setView(mode){viewMode=mode;localStorage.setItem('hb-view-mode',mode);render();}
@@ -211,7 +215,7 @@ function startCaptureWatch(){captureSeen=new Set((state.accounts||[]).map(a=>a.p
 $('openCapture').onclick=()=>{startCaptureWatch();fillCapture();fillContainer();openModal('captureModal');};$('checkCert').onclick=fillCapture;
 $('refreshContainer').onclick=fillContainer;$('startCapture').onclick=e=>actCapture('start',e.currentTarget);$('stopCapture').onclick=e=>actCapture('stop',e.currentTarget);
 $('saveSettings').onclick=async()=>{try{const payload={interval_minutes:Number($('globalInterval').value),proxy:$('globalProxy').value.trim()};state=await api('/api/config',{method:'POST',body:JSON.stringify(payload)});fillSettings();render();$('settingsMsg').textContent='设置已保存';$('settingsMsg').className='form-msg';}catch(e){$('settingsMsg').textContent=e.message;$('settingsMsg').className='form-msg error';}};
-$('saveWecom').onclick=async()=>{const msg=$('wecomMsg');try{msg.textContent='正在保存…';msg.className='form-msg';const payload={wecom_corp_id:$('wecomCorpId').value.trim(),wecom_agent_id:$('wecomAgentId').value.trim(),wecom_app_secret:$('wecomAppSecret').value.trim(),wecom_app_token:$('wecomAppToken').value.trim(),wecom_app_aes_key:$('wecomAppAesKey').value.trim(),wecom_admin_user:$('wecomAdminUser').value.trim(),wecom_allowed_users:$('wecomAllowedUsers').value.trim(),wecom_api_base:$('wecomApiBase').value.trim(),wecom_public_base:$('wecomPublicBase').value.trim(),wecom_webhook:$('wecomWebhook').value.trim(),wecom_enabled:$('wecomEnabled').checked,wecom_warning_months:Number($('warningMonths').value),wecom_cooldown_hours:Number($('cooldownHours').value)};const proxyValue=$('wecomProxy').value.trim();if(!proxyValue.includes('***'))payload.wecom_proxy=proxyValue;state=await api('/api/config',{method:'POST',body:JSON.stringify(payload)});fillAppSettings();render();msg.textContent='企业微信配置已保存';msg.className='form-msg';}catch(e){msg.textContent=e.message;msg.className='form-msg error';}};
+$('saveWecom').onclick=async()=>{const msg=$('wecomMsg');try{msg.textContent='正在保存…';msg.className='form-msg';const payload={wecom_corp_id:$('wecomCorpId').value.trim(),wecom_agent_id:$('wecomAgentId').value.trim(),wecom_app_secret:$('wecomAppSecret').value.trim(),wecom_app_token:$('wecomAppToken').value.trim(),wecom_app_aes_key:$('wecomAppAesKey').value.trim(),wecom_admin_user:$('wecomAdminUser').value.trim(),wecom_allowed_users:$('wecomAllowedUsers').value.trim(),wecom_api_base:$('wecomApiBase').value.trim(),wecom_public_base:baseFromCallback($('callbackUrl').value),wecom_webhook:$('wecomWebhook').value.trim(),wecom_enabled:$('wecomEnabled').checked,wecom_warning_months:Number($('warningMonths').value),wecom_cooldown_hours:Number($('cooldownHours').value)};const proxyValue=$('wecomProxy').value.trim();if(!proxyValue.includes('***'))payload.wecom_proxy=proxyValue;state=await api('/api/config',{method:'POST',body:JSON.stringify(payload)});fillAppSettings();render();msg.textContent='企业微信配置已保存';msg.className='form-msg';}catch(e){msg.textContent=e.message;msg.className='form-msg error';}};
 $('copyCallback').onclick=async()=>{try{await navigator.clipboard.writeText($('callbackUrl').value);$('wecomMsg').textContent='回调地址已复制';$('wecomMsg').className='form-msg';}catch(e){$('callbackUrl').select();$('wecomMsg').textContent='请手动复制（Ctrl+C）';$('wecomMsg').className='form-msg';}};
 $('checkWecomApp').onclick=async()=>{const msg=$('wecomMsg');try{$('checkWecomApp').disabled=true;msg.textContent='正在检测…';msg.className='form-msg';const r=await api('/api/notifications/wecom/app/check',{method:'POST'});msg.textContent=r.message;msg.className='form-msg';}catch(e){msg.textContent=e.message;msg.className='form-msg error';}finally{$('checkWecomApp').disabled=false;}};
 $('testNotify').onclick=async()=>{const msg=$('wecomMsg');try{const r=await api('/api/notifications/wecom/test',{method:'POST'});msg.textContent=r.message;msg.className='form-msg';}catch(e){msg.textContent=e.message;msg.className='form-msg error';}};

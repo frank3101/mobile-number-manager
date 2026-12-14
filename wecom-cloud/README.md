@@ -1,73 +1,33 @@
-# 企业微信互通 · 出站中转（路 A：回调走 Lucky）
+# 企业微信互通 · 配置说明（结论：云服务器 80 端口可直接用，无需中转）
 
-两个方向彻底分开：
+实测 `http://47.112.14.225/cgi-bin/gettoken` 会返回企业微信的 JSON（`from ip: 47.112.14.225`），
+说明你 80 端口上那个「微信代理」本身就是把 `/cgi-bin/*` 反代到 `qyapi.weixin.qq.com`。
+所以**不用装中转、不用改 80 端口、不用配正向代理**，面板里只填两个地址：
 
-```
-① 回调（入站）：企业微信 ──> Lucky（你家动态公网 IP）──> NAS 面板 :10086/api/wecom/callback
-② 调用（出站）：NAS ──> 云服务器 :8080/qyapi/... ──> qyapi.weixin.qq.com
-                              出口 IP = 47.112.14.225 = 企业微信「企业可信IP」
-```
+| 面板字段 | 填什么 | 说明 |
+|---|---|---|
+| **服务器地址** | `http://47.112.14.225` | 照原样保存，不加 `/qyapi` 后缀。企微 API 从这台服务器出去；把它填进企业微信后台「企业可信IP」 |
+| **回调地址** | `https://你的Lucky域名:端口/api/wecom/callback` | 例：`https://mobilie.cyx828.top:8888/api/wecom/callback`。填 Lucky 反代访问本项目的**外网域名+后缀**，写进企微后台「接收消息」的 URL |
 
-云服务器**只承担 ②**：一个几百行的 Python 脚本，占 8080，不碰 80 上的微信代理，
-不需要 SSH 隧道，NAS 上不用装任何东西。
+回调地址**不能**填 `192.168.x.x` / `10.x` 这类局域网地址——企业微信服务器访问不到，面板会直接拒绝保存。
+企业微信支持任意端口，非 80 端口要在 URL 里带端口号。
 
-## 0. 先试「不装中转」
+## Lucky 反代规则
 
-80 端口上那个微信代理如果支持 `CONNECT`（标准 HTTP 转发代理都支持），
-**什么都不用装**：面板第 3 步「出站代理」填 `http://47.112.14.225`（不写端口就是 80），
-「API 中转地址」留空，直接点「检测连通」。
+- 域名：`mobilie.cyx828.top`，对外端口：`8888`（HTTPS，证书由 Lucky 自动申请）
+- 路径保留即可，转发目标：`http://NAS内网IP:10086`（本面板）
+- 后端同时支持 `/api/wecom/callback` 和 `/wecom/callback` 两种路径，Lucky 规则写哪个都行
+- 关闭缓存、不要改写请求体（企微回调是 XML，签名对原文敏感）
+- 验证：浏览器访问 `https://你的域名:端口/api/wecom/callback` → 期望 **403**（无签名被拒，说明链路通）
 
-先在 NAS 上验一条：
+## 面板里其余字段
 
-```bash
-docker exec -i mobile-number-manager python - <<'PY'
-import asyncio, aiohttp
-async def main():
-    async with aiohttp.ClientSession() as s:
-        async with s.post("https://qyapi.weixin.qq.com/cgi-bin/gettoken",
-                          json={"corpid": "x", "corpsecret": "y"},
-                          proxy="http://47.112.14.225", timeout=15) as r:
-            print(r.status, (await r.text())[:120])
-asyncio.run(main())
-PY
-```
-
-- 返回 `200 {"errcode":40013,...}` → 隧道通了（凭证是我瞎填的，40013 正常）→ 走上面这条路，下面第 1 节全部跳过。
-- 返回 `403` / `405` / `Proxy CONNECT aborted` / 超时 → 那个端口不是通用转发代理，按第 1 节装中转。
-
-## 1. 云服务器（只装出站中转）
-
-```bash
-# 上传本目录三个文件
-scp wecom_relay.py wecom-relay.service setup.sh root@47.112.14.225:/root/wecom/
-ssh root@47.112.14.225 'cd /root/wecom && bash setup.sh'
-```
-
-- 80 端口继续给微信代理，中转固定监听 **8080**。
-- 安全组放行 **TCP 8080**（建议只放行你家宽带的出口 IP；至少不要对全网无脑开放）。
-- 自检：`curl http://47.112.14.225:8080/health` → `ok`
-- `setup.sh` 会打印本机出口 IP，就是填进「企业可信IP」的那个。
-
-## 2. 企业微信后台
-
-| 位置 | 值 |
-|---|---|
-| 应用 → 接收消息 → URL | `http://Lucky的域名:端口/api/wecom/callback`（如 `http://mobilie.cyx828.top:8888/api/wecom/callback`） |
-| Token / EncodingAESKey | 应用里随机生成，与面板填一致 |
-| 开发者接口 → 企业可信IP | `47.112.14.225`（只填 IP，不带端口） |
-
-非 80 端口要在 URL 里带端口号，这是企业微信允许的。
-
-## 3. 面板「企业微信互通」
-
-| 字段 | 值 |
+| 字段 | 来源 |
 |---|---|
 | CorpID / AgentID / Secret | 自建应用详情页 |
-| 回调 Token / EncodingAESKey | 同上，两边一致 |
-| 公网访问前缀 | `http://mobilie.cyx828.top:8888`（用来生成回调地址，方便复制） |
-| **出站代理** | `http://47.112.14.225`（走现成代理时填这个，不写端口=80） |
-| **API 中转地址** | `http://47.112.14.225:8080/qyapi`（只有装中转时才填；与上一行**只能填一个**） |
-| 接收测试消息的 UserID | 你自己的成员账号 |
+| 回调 Token / EncodingAESKey | 「接收消息」页随机生成，与企业微信后台填的完全一致（43 位） |
+| 接收测试消息的成员 UserID | 你自己的成员账号 |
+| 高级 · 出站代理 | 一般留空；只有服务器地址是「HTTP 转发代理」而不是反代时才填 |
 
 保存后依次点「检测连通」→「发送测试消息」。
 
@@ -75,14 +35,14 @@ ssh root@47.112.14.225 'cd /root/wecom && bash setup.sh'
 
 | 现象 | 原因 |
 |---|---|
-| 后台保存 URL 提示验证失败 | Lucky 反代没通（先 `curl http://域名:端口/api/wecom/callback` 看是否 403） |
-| `60020 not allow to access from your ip` | 可信IP 没填 `47.112.14.225`，或「出站代理 / API 中转地址」都空着（仍在直连家宽） |
-| `代理拒绝建立 HTTPS 隧道（HTTP 403/405）` | 80 端口那个服务不是普通转发代理，改用第 1 节的中转 |
-| `出站代理不可用` | 代理端口没放行，或代理只允许特定来源 IP |
-| `连不上企业微信接口（http://…/qyapi）` | 中转没起：`systemctl status wecom-relay`、`journalctl -u wecom-relay -f` |
-| 回调能进但回复没反应 | 面板日志里搜 `[wecom]`，看解密是否成功（AESKey 不一致会报解密失败） |
+| 保存回调地址报「不能是局域网/本机地址」 | 填了 192.168.x.x，改成 Lucky 的域名 |
+| 企微后台保存 URL 验证失败 | Lucky 没通，先浏览器访问看是否 403 |
+| `60020 not allow to access from your ip` | 「服务器地址」空着（直连家宽），或后台可信IP 不是 `47.112.14.225` |
+| `连不上企业微信接口（http://47.112.14.225）` | 云服务器 80 端口那个代理没在跑 |
+| 回调能进但回复没反应 | 看面板日志 `[wecom]`，多为 AESKey 与企业微信后台不一致 |
 
-## 以后别的项目也要接企微
+## 关于 `wecom-cloud/`（可选，本项目不需要）
 
-这台中转是通用的：`/qyapi/*` 原样代理。新项目只要把 API 根地址换成
-`http://47.112.14.225:8080/qyapi`，可信IP 不用再改。
+`wecom_relay.py` / `wecom-relay.service` / `setup.sh` 是当初以为 80 端口只是转发代理时准备的备用中转：
+如果哪天你的 80 端口不再反代 `/cgi-bin`，可以把它装到云服务器（监听 8080），
+然后把面板「服务器地址」改成 `http://47.112.14.225:8080/qyapi`。当前不需要部署。
