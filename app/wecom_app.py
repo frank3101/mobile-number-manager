@@ -254,6 +254,7 @@ def allowed_user(cfg: dict[str, str], user: str) -> bool:
 def format_balances(accounts: list[dict[str, Any]]) -> str:
     lines = []
     for account in sorted(accounts, key=lambda a: str(a.get("name") or "")):
+        name = str(account.get("name") or "未命名")
         phone = str(account.get("phone") or "未填写")
         snapshot = account.get("snapshot") or {}
         balance = snapshot.get("balance")
@@ -261,7 +262,7 @@ def format_balances(accounts: list[dict[str, Any]]) -> str:
             suffix = "暂无（查询异常）" if account.get("status") != "healthy" else "暂无"
         else:
             suffix = f"{float(balance):.2f}元"
-        lines.append(f"{phone}，余额：{suffix}")
+        lines.append(f"【{name}】{phone}，余额：{suffix}")
     return "\n".join(lines) if lines else "暂无号码，请先在监控面板添加。"
 
 

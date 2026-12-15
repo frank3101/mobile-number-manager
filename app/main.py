@@ -693,7 +693,8 @@ async def api_test_wecom(_token: None = Depends(require_token)) -> dict[str, str
 
 async def _handle_wecom_command(cfg: dict[str, str], user: str, command: str) -> None:
     try:
-        await refresh_once()
+        # 直接使用最近一次查询保存下来的余额，不再实时触发运营商查询，
+        # 避免企业微信里频繁点菜单导致账号被风控。
         accounts = status_payload()["accounts"]
         content = format_balances(accounts) if command == "balances" else format_low_balances(accounts)
         await send_app_text(cfg, user, content)

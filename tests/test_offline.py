@@ -529,8 +529,9 @@ def test_wecom_app_formats_and_commands():
         {"name": "C03", "phone": "13000000003", "status": "auth_expired", "snapshot": None},
     ]
     text = format_balances(accounts)
-    assert "13000000001，余额：8.20元" in text
-    assert "13000000003，余额：暂无（查询异常）" in text
+    assert "【A01】13000000001，余额：8.20元" in text
+    assert "【B02】13000000002，余额：10.00元" in text
+    assert "【C03】13000000003，余额：暂无（查询异常）" in text
     low = format_low_balances(accounts)
     assert "【A01】，手机号：13000000001，余额：8.20元" in low
     assert "B02" not in low and "C03" not in low
