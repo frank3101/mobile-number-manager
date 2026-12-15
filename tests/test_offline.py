@@ -694,6 +694,14 @@ def test_wecom_callback_url_lan_rejected_and_suffix_stripped(tmp_path, monkeypat
     asyncio.run(api_config(ConfigIn(
         wecom_public_base="https://mobilie.cyx828.top:8888/api/wecom/callback"), None))
     assert status_payload()["wecom_public_base"] == "https://mobilie.cyx828.top:8888"
+    # 回调 Token / EncodingAESKey：留空保存不能把已保存的值清掉
+    token = "tok-123456"
+    aes = base64.b64encode(b"x" * 32).decode().rstrip("=")
+    assert len(aes) == 43
+    asyncio.run(api_config(ConfigIn(wecom_app_token=token, wecom_app_aes_key=aes), None))
+    asyncio.run(api_config(ConfigIn(wecom_app_token="", wecom_app_aes_key=""), None))
+    assert main_module.store.wecom_app_token() == token
+    assert main_module.store.wecom_app_aes_key() == aes
     # 两种回调路径都注册了路由（Lucky 规则写 /wecom/callback 也行）
     paths = {getattr(r, "path", "") for r in main_module.app.routes}
     assert {"/api/wecom/callback", "/wecom/callback"} <= paths

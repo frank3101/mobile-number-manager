@@ -108,7 +108,7 @@ header{border-bottom:1px solid var(--line);background:#101113dd;backdrop-filter:
       <h3>② 应用凭证</h3>
       <div class="settings-row"><div><label for="wecomCorpId">企业 ID（CorpID）</label><input id="wecomCorpId" placeholder="ww..."></div><div><label for="wecomAgentId">应用 AgentID</label><input id="wecomAgentId" inputmode="numeric" placeholder="1000002"></div></div>
       <label for="wecomAppSecret">应用 Secret</label><input id="wecomAppSecret" type="password" autocomplete="new-password" placeholder="留空表示不修改已保存的 Secret">
-      <div class="settings-row"><div><label for="wecomAppToken">回调 Token</label><input id="wecomAppToken" autocomplete="off"></div><div><label for="wecomAppAesKey">EncodingAESKey</label><input id="wecomAppAesKey" autocomplete="off" placeholder="43 位"></div></div>
+      <div class="settings-row"><div><label for="wecomAppToken">回调 Token</label><input id="wecomAppToken" autocomplete="off" placeholder="已保存则留空表示不修改"></div><div><label for="wecomAppAesKey">EncodingAESKey</label><input id="wecomAppAesKey" autocomplete="off" placeholder="43 位，已保存留空不改"></div></div>
       <label for="wecomAdminUser">接收测试消息的成员 UserID</label><input id="wecomAdminUser" placeholder="企业微信成员账号，如 zhangsan">
       <div class="actions"><button class="primary" id="saveWecom">保存并应用</button><button id="checkWecomApp">检测连通</button><button id="testWecomApp">发送测试消息</button><button id="deployWecomMenu">部署菜单</button></div>
       <div class="hint">「部署菜单」会在企业微信应用底部生成两个按钮：<b>一键查询</b>、<b>余额不足</b>，点击即自动回复结果。</div>

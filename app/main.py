@@ -623,10 +623,14 @@ async def api_config(body: ConfigIn,
         store.data["wecom_warning_months"] = body.wecom_warning_months
     if body.wecom_cooldown_hours is not None:
         store.data["wecom_cooldown_hours"] = body.wecom_cooldown_hours
-    for key in ("wecom_corp_id", "wecom_app_token", "wecom_app_aes_key",
-                "wecom_allowed_users", "wecom_admin_user"):
+    for key in ("wecom_corp_id", "wecom_allowed_users", "wecom_admin_user"):
         value = getattr(body, key, None)
         if value is not None:
+            store.data[key] = value.strip()
+    # 回调 Token / EncodingAESKey：前端留空表示「不修改」，不能被空字符串覆盖
+    for key in ("wecom_app_token", "wecom_app_aes_key"):
+        value = getattr(body, key, None)
+        if value is not None and value.strip():
             store.data[key] = value.strip()
     if body.wecom_agent_id is not None:
         agent_id = body.wecom_agent_id.strip()
