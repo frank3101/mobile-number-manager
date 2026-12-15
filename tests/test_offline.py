@@ -603,6 +603,39 @@ def test_wecom_callback_signature_and_encryption():
         decrypt_message(key, "not-base64")
 
 
+def test_wecom_decrypt_accepts_32byte_block_padding():
+    """企业微信按 32 字节块做 PKCS7 填充，填充值 17~32 也必须能解。"""
+    import os
+    import secrets
+    import struct
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    from app.wecom_app import decrypt_message, encrypt_message
+
+    key = base64.b64encode(os.urandom(32)).decode().rstrip("=")
+    raw_key = base64.b64decode(key + "=")
+
+    def wecom_encrypt(text: str) -> str:
+        raw = text.encode()
+        framed = secrets.token_bytes(16) + struct.pack("!I", len(raw)) + raw + b"wxcorpid"
+        pad = 32 - (len(framed) % 32)
+        framed += bytes([pad]) * pad
+        cipher = Cipher(algorithms.AES(raw_key), modes.CBC(raw_key[:16])).encryptor()
+        return base64.b64encode(cipher.update(framed) + cipher.finalize()).decode()
+
+    hit_big_pad = False
+    for n in range(1, 40):
+        plain = "<xml><Content>" + ("测" * n) + "</Content></xml>"
+        enc = wecom_encrypt(plain)
+        padded_len = (len(plain.encode()) + 20 + len(b"wxcorpid"))
+        pad = 32 - (padded_len % 32)
+        if pad > 16:
+            hit_big_pad = True
+        assert decrypt_message(key, enc).decode() == plain
+    assert hit_big_pad
+    # 自己实现的加密同样能被解开（往返）
+    assert decrypt_message(key, encrypt_message(key, plain)).decode() == plain
+
+
 def test_wecom_app_secret_encrypted_and_access_token_cached(tmp_path, monkeypatch):
     from app.wecom_app import get_access_token
     key = Fernet.generate_key().decode()

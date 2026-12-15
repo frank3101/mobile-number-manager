@@ -13,7 +13,6 @@ from typing import Any
 from urllib.parse import urlencode, urlsplit
 
 import aiohttp
-from cryptography.hazmat.primitives import padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 DEFAULT_API_BASE = "https://qyapi.weixin.qq.com"
@@ -157,19 +156,26 @@ def decrypt_message(aes_key: str, encrypted: str) -> bytes:
         if len(key) != 32:
             raise ValueError("AES Key 长度不正确")
         blob = base64.b64decode(encrypted, validate=True)
+        if not blob or len(blob) % 16:
+            raise ValueError("密文长度不正确")
         decipher = Cipher(algorithms.AES(key), modes.CBC(key[:16])).decryptor()
         padded = decipher.update(blob) + decipher.finalize()
-        unpadder = padding.PKCS7(128).unpadder()
-        plain = unpadder.update(padded) + unpadder.finalize()
+        # 企业微信按 32 字节块做 PKCS7 填充，填充值可能是 17~32，
+        # 不能用标准的 16 字节 unpadder（会误判为非法填充），这里手动校验。
+        pad = padded[-1] if padded else 0
+        if pad < 1 or pad > 32 or pad > len(padded) or padded[-pad:] != bytes([pad]) * pad:
+            raise ValueError("填充校验失败")
+        plain = padded[:-pad]
         if len(plain) < 20:
             raise ValueError("消息内容不完整")
         length = struct.unpack("!I", plain[16:20])[0]
-        message = plain[20:20 + length]
-        if len(message) != length:
+        if length > len(plain) - 20:
             raise ValueError("消息长度校验失败")
+        message = plain[20:20 + length]
+        message.decode("utf-8")
         return message
     except Exception as err:
-        raise ValueError("企业微信回调解密失败，请检查 EncodingAESKey") from err
+        raise ValueError(f"企业微信回调解密失败：{err}") from err
 
 
 def encrypt_message(aes_key: str, message: str) -> str:
@@ -178,10 +184,11 @@ def encrypt_message(aes_key: str, message: str) -> str:
         raise ValueError("EncodingAESKey 长度不正确")
     raw = message.encode()
     framed = secrets.token_bytes(16) + struct.pack("!I", len(raw)) + raw + secrets.token_bytes(16)
-    padded = padding.PKCS7(128).padder()
-    padded_data = padded.update(framed) + padded.finalize()
+    # 与官方一致：按 32 字节块填充，填充值 1~32
+    pad = 32 - (len(framed) % 32)
+    padded = framed + bytes([pad]) * pad
     cipher = Cipher(algorithms.AES(key), modes.CBC(key[:16])).encryptor()
-    blob = cipher.update(padded_data) + cipher.finalize()
+    blob = cipher.update(padded) + cipher.finalize()
     return base64.b64encode(blob).decode()
 
 
