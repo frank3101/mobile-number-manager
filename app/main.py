@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import re
 import time
@@ -35,6 +36,7 @@ from .wecom_app import (
 )
 
 STATIC = Path(__file__).parent / "static"
+logger = logging.getLogger("uvicorn.error")
 store: Store
 service: AccountService
 scheduler_task: asyncio.Task | None = None
@@ -730,15 +732,33 @@ async def wecom_callback(request: Request) -> PlainTextResponse:
     signature = params.get("msg_signature", "")
     timestamp = params.get("timestamp", "")
     nonce = params.get("nonce", "")
+    body = b""
+    encrypted = ""
     try:
-        message = parse_callback_xml(await request.body())
+        body = await request.body()
+        message = parse_callback_xml(body)
         encrypted = message.get("Encrypt", "")
+        if not encrypted:
+            raise ValueError("回调缺少 Encrypt 字段")
         if not verify_signature(cfg, signature, timestamp, nonce, encrypted):
             raise ValueError("签名验证失败")
-        fields = parse_callback_xml(decrypt_message(cfg["aes_key"], encrypted))
+        try:
+            fields = parse_callback_xml(decrypt_message(cfg["aes_key"], encrypted))
+        except ValueError as err:
+            raise ValueError(f"AES 解密失败：{err}") from err
     except ValueError as err:
+        detail = (f"企业微信回调被拒：{err}"
+                  f"（body={len(body)}B encrypt={len(encrypted)}B sig={'有' if signature else '无'}）")
+        logger.warning(detail)
+        try:
+            store.event("wecom_callback_rejected", detail, level="warning")
+        except Exception:
+            pass
         raise HTTPException(status_code=403, detail=str(err)) from err
     user = fields.get("FromUserName", "")
+    logger.info("企业微信回调已接收：user=%s type=%s event=%s key=%s",
+                user, fields.get("MsgType", ""), fields.get("Event", ""),
+                fields.get("EventKey", ""))
     message_id = fields.get("MsgId", "")
     if message_id and message_id in _seen_wecom_messages:
         return PlainTextResponse("success")
