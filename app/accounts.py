@@ -130,7 +130,14 @@ class AccountService:
             credential = self.store.account_credential(account)
             if not credential:
                 raise AuthExpired("尚未导入移动 autoLogin 凭证")
-            return await CmccAppClient(credential, proxy, self.timeout).fetch()
+            cached = self.store.account_mobile_session(account)
+            client = CmccAppClient(credential, proxy, self.timeout, session=cached)
+            try:
+                return await client.fetch()
+            finally:
+                # 登录/查询刷新出的新 JSESSIONID 落盘，下次优先复用，减少 autoLogin。
+                if client.cookie != cached:
+                    self.store.set_account_mobile_session(account, client.cookie)
         if carrier not in ("unicom", "telecom"):
             raise ProtocolDrift("不支持的运营商")
         data = (self._unicom_data(account) if carrier == "unicom"

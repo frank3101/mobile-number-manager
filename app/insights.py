@@ -14,7 +14,7 @@ STATUS_LABELS = {
     "pending": "等待查询",
     "auth_expired": "凭证失效",
     "maintenance": "运营商维护",
-    "rate_limited": "登录频繁·冷却中",
+    "rate_limited": "风控冷却中",
     "network": "网络异常",
     "protocol_drift": "接口异常",
     "unknown": "未知错误",

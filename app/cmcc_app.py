@@ -49,6 +49,9 @@ TOKEN_IV = b"9791027341711819"
 OK = "000000"
 SESSION_EXPIRED = "410000"
 LOGIN_RATE_LIMITED = {"233031"}
+# 214100：请求疑似存在风险，请完成验证（连续多次 autoLogin 后的风控挑战）。
+LOGIN_RISK_CHALLENGE = {"214100"}
+RISK_COOLDOWN_SECONDS = 21600  # 6 小时
 LOGIN_TEMPORARY_HINTS = re.compile("频繁|繁忙|稍后|超时|限制|风控")
 
 _login_lock = asyncio.Lock()
@@ -261,14 +264,18 @@ def _decode(text: str, key: bytes, iv: bytes) -> dict:
 
 class CmccAppClient:
     # 握手阶段的偶发拒绝（SSLV3_ALERT_HANDSHAKE_FAILURE）不代表登录失败，
-    # 允许在「请求未到达业务层」的前提下重连，最多 3 次。
-    login_attempts = 3
+    # 允许在「请求未到达业务层」的前提下重连，最多 5 次。
+    login_attempts = 5
 
-    def __init__(self, credential: str, proxy: str = "", timeout: int = 25) -> None:
+    def __init__(self, credential: str, proxy: str = "", timeout: int = 25,
+                 session: str = "") -> None:
         self.envelope, self.phone = parse_credential(credential)
         self.proxy = proxy
         self.timeout = timeout
         self._biz = biz_envelope(self.envelope)
+        # 缓存的 JSESSIONID（来自上一次 autoLogin / 业务查询返回的 Set-Cookie）。
+        # 复用它可避免每次查询都重新 autoLogin，降低触发 214100/233031 风控的概率。
+        self.cookie = (session or "").strip()
 
     async def _post(self, session: aiohttp.ClientSession, host: str, path: str,
                     headers: dict[str, str], body: str,
@@ -324,12 +331,16 @@ class CmccAppClient:
             if code in LOGIN_RATE_LIMITED:
                 # 风控限流：凭据有效，冷却后可恢复，单独归类以便界面给出准确提示。
                 raise RateLimited(message)
+            if code in LOGIN_RISK_CHALLENGE:
+                # 214100 需要人工验证/冷却，不能按“凭证失效”每小时重试，否则越试越久。
+                raise RateLimited(message, cooldown_seconds=RISK_COOLDOWN_SECONDS)
             if LOGIN_TEMPORARY_HINTS.search(desc):
                 raise Maintenance(message)
             raise AuthExpired(message)
         cookie = session_cookie(cookies)
         if not cookie:
             raise NetworkError("autoLogin 未返回会话 Cookie")
+        self.cookie = cookie
         return cookie
 
     async def _query(self, session: aiohttp.ClientSession, key: str,
@@ -351,21 +362,16 @@ class CmccAppClient:
             raise NetworkError(f"{key}: {code} {out.get('retDesc') or ''}".strip())
         return out.get("rspBody") or {}
 
-    async def fetch(self) -> dict[str, Any]:
-        async with aiohttp.ClientSession(
-            cookie_jar=aiohttp.DummyCookieJar(),
-            connector=aiohttp.TCPConnector(ssl=SSL_CONTEXT),
-        ) as session:
-            cookie = await self._refresh(session)
-            raw: dict[str, Any] = {}
-            errors: dict[str, str] = {}
-            for key in PATHS:
-                try:
-                    raw[key] = await self._query(session, key, cookie)
-                except AuthExpired:
-                    raise
-                except (NetworkError, ProtocolDrift) as exc:
-                    raw[key], errors[key] = None, str(exc)
+    async def _fetch_all(self, session: aiohttp.ClientSession, cookie: str) -> dict[str, Any]:
+        raw: dict[str, Any] = {}
+        errors: dict[str, str] = {}
+        for key in PATHS:
+            try:
+                raw[key] = await self._query(session, key, cookie)
+            except AuthExpired:
+                raise
+            except (NetworkError, ProtocolDrift) as exc:
+                raw[key], errors[key] = None, str(exc)
         if raw.get("fee") is None:
             raise NetworkError("；".join(errors.values()) or "话费查询失败")
         fee = raw.get("fee") or {}
@@ -392,3 +398,17 @@ class CmccAppClient:
         if errors:
             snapshot["partial_errors"] = errors
         return snapshot
+
+    async def fetch(self) -> dict[str, Any]:
+        async with aiohttp.ClientSession(
+            cookie_jar=aiohttp.DummyCookieJar(),
+            connector=aiohttp.TCPConnector(ssl=SSL_CONTEXT),
+        ) as session:
+            if self.cookie:
+                try:
+                    # 先用上次保存的会话直接查余额，不重新 autoLogin。
+                    return await self._fetch_all(session, self.cookie)
+                except AuthExpired:
+                    self.cookie = ""
+            self.cookie = await self._refresh(session)
+            return await self._fetch_all(session, self.cookie)

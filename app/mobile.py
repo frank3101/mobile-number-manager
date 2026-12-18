@@ -58,11 +58,15 @@ class Maintenance(Exception):
 
 
 class RateLimited(Exception):
-    """Login rejected by carrier risk control (e.g. autoLogin 233031).
+    """Login rejected by carrier risk control (e.g. autoLogin 233031 / 214100).
 
     凭据本身有效，只是短时间内的登录/查询次数触发了风控，需要静默冷却后重试。
     与 Maintenance 区分：不必去探测维护公告，也不该触发掉线预警。
     """
+
+    def __init__(self, message: str = "", cooldown_seconds: int = 0) -> None:
+        super().__init__(message)
+        self.cooldown_seconds = cooldown_seconds
 
 
 class NetworkError(Exception):

@@ -836,7 +836,7 @@ def test_rate_limited_status_mapping():
     """风控限流要独立成 rate_limited，不能再落到「运营商维护」。"""
     from app.insights import OFFLINE_STATUSES, STATUS_LABELS
 
-    assert STATUS_LABELS["rate_limited"] == "登录频繁·冷却中"
+    assert STATUS_LABELS["rate_limited"] == "风控冷却中"
     assert "rate_limited" in OFFLINE_STATUSES
 
 
@@ -1114,3 +1114,88 @@ def test_capture_reads_phone_from_login_response():
     assert cap._phone_in_bytes(b'{"tel":"+8615828138722"}') == "15828138722"
     # 响应里只有无关数字时不能乱认
     assert cap._phone_in_json(b'{"ad":"13800000000"}') == ""
+
+
+def test_mobile_risk_challenge_214100_is_rate_limited_with_cooldown(monkeypatch):
+    """autoLogin 214100 属于风控验证，不能归类为凭证失效并每小时重试。"""
+    import app.cmcc_app as cmcc
+    from app.mobile import RateLimited
+
+    client = cmcc.CmccAppClient('{"tel":"13800138000","xk":"test"}')
+    text = cmcc._encrypt('{"retCode":"214100","retDesc":"请求疑似存在风险，请您完成验证"}',
+                         cmcc.LOGIN_RESP_KEY, cmcc.LOGIN_IV)
+
+    async def fake_post(*_a, **_k):
+        return text, []
+
+    async def no_sleep(*_a, **_k):
+        return None
+
+    monkeypatch.setattr(client, "_post", fake_post)
+    monkeypatch.setattr(cmcc.asyncio, "sleep", no_sleep)
+    monkeypatch.setattr(cmcc, "_last_login", 0.0)
+    with pytest.raises(RateLimited) as info:
+        asyncio.run(client._refresh(None))
+    assert "214100" in str(info.value)
+    assert info.value.cooldown_seconds == cmcc.RISK_COOLDOWN_SECONDS == 21600
+
+
+def test_mobile_session_cookie_reused_and_refreshed_on_expire(monkeypatch):
+    """有缓存 JSESSIONID 时直接查余额不调 autoLogin；会话失效才重新登录。"""
+    import app.cmcc_app as cmcc
+    from app.mobile import AuthExpired
+
+    class FakeSession:
+        def __init__(self, *_a, **_k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_a):
+            return False
+
+    monkeypatch.setattr(cmcc.aiohttp, "ClientSession", FakeSession)
+    monkeypatch.setattr(cmcc.aiohttp, "TCPConnector", lambda **_k: None)
+
+    expire = {"on": False}
+
+    async def fake_refresh(self, _session):
+        calls.append("refresh")
+        self.cookie = "JSESSIONID=new"
+        return self.cookie
+
+    async def fake_fetch_all(self, _session, cookie):
+        calls.append(("fetch", cookie))
+        if expire["on"] and cookie == "JSESSIONID=old":
+            raise AuthExpired("会话已失效")
+        return {"balance": 1.0}
+
+    for name, fn in (("_refresh", fake_refresh), ("_fetch_all", fake_fetch_all)):
+        monkeypatch.setattr(cmcc.CmccAppClient, name, fn)
+
+    prem = '{"tel":"13800138000","xk":"test"}'
+    calls = []
+    client = cmcc.CmccAppClient(prem, session="JSESSIONID=old")
+    assert asyncio.run(client.fetch()) == {"balance": 1.0}
+    assert calls == [("fetch", "JSESSIONID=old")]  # 没触发 refresh
+
+    calls.clear()
+    expire["on"] = True
+    client = cmcc.CmccAppClient(prem, session="JSESSIONID=old")
+    assert asyncio.run(client.fetch()) == {"balance": 1.0}
+    assert calls == [("fetch", "JSESSIONID=old"), "refresh", ("fetch", "JSESSIONID=new")]
+    assert client.cookie == "JSESSIONID=new"
+
+
+def test_store_mobile_session_encrypted(tmp_path):
+    """缓存的会话 Cookie 必须加密落盘，不能明文出现在 state.json。"""
+    key = Fernet.generate_key().decode()
+    path = tmp_path / "state.json"
+    store = Store(path, key)
+    account = store.add_account(name="M", carrier="mobile", phone="13800138000")
+    store.set_account_mobile_session(account, "JSESSIONID=secret-cookie")
+    raw = path.read_text(encoding="utf-8")
+    assert "secret-cookie" not in raw
+    assert store.account_mobile_session(account) == "JSESSIONID=secret-cookie"
+    assert store.account_mobile_session({"mobile_session": ""}) == ""

@@ -234,6 +234,13 @@ class Store:
         if touch:
             account["credential_set_at"] = NOW()
 
+    def account_mobile_session(self, account: dict[str, Any]) -> str:
+        """缓存的移动 App 会话 Cookie（加密存储，用于减少 autoLogin 次数）。"""
+        return self._decode_secret(account.get("mobile_session"))
+
+    def set_account_mobile_session(self, account: dict[str, Any], value: str) -> None:
+        account["mobile_session"] = self._encode_secret(value) if value else ""
+
     def wecom_webhook(self) -> str:
         return self._decode_secret(self.data.get("wecom_webhook"))
 
