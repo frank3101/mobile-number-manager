@@ -1386,3 +1386,228 @@ def test_adb_job_proxy_failure_marks_failed(monkeypatch, tmp_path):
     assert ("launch", "192.168.31.102:5555") not in calls
     assert ("force_stop", "192.168.31.102:5555") in calls
     assert job["summary"] == "成功 0 个，失败 2 个"
+
+
+# ---------------------------------------------------------------- PhoneHub backend
+
+def test_phonehub_config_helpers(monkeypatch):
+    from app import phonehub
+
+    monkeypatch.delenv("PHONEHUB_URL", raising=False)
+    monkeypatch.delenv("PHONEHUB_TOKEN", raising=False)
+    assert phonehub.enabled() is False
+    assert phonehub.host() == ""
+    monkeypatch.setenv("PHONEHUB_URL", "https://192.168.31.200:16666/")
+    assert phonehub.enabled() is False  # 缺 token 不生效
+    monkeypatch.setenv("PHONEHUB_TOKEN", "pw")
+    assert phonehub.enabled() is True
+    assert phonehub.host() == "192.168.31.200"
+    assert phonehub.url() == "https://192.168.31.200:16666"
+    assert phonehub.normalize_url("192.168.31.200:16666") == "https://192.168.31.200:16666"
+    with pytest.raises(ValueError):
+        phonehub.normalize_url("ftp://x")
+
+
+def test_adb_uses_phonehub_transport_when_configured(monkeypatch):
+    from app import adb_refresh as adb
+    from app import phonehub
+
+    monkeypatch.setenv("PHONEHUB_URL", "https://192.168.31.200:16666")
+    monkeypatch.setenv("PHONEHUB_TOKEN", "pw")
+    calls = []
+
+    async def fake_devices():
+        return [{"label": "B03", "serial": "192.168.31.223:5555", "state": "device",
+                 "model": "PEQM00", "ip": "192.168.31.223"}]
+
+    async def fake_shell(serial, command, timeout=15):
+        calls.append((serial, command))
+        return "192.168.31.200:8888\n"
+
+    async def deny_run(*args, **kwargs):  # 走 PhoneHub 时不应再调用本机 adb
+        raise AssertionError("local adb should not be used when PhoneHub is configured")
+
+    monkeypatch.setattr(phonehub, "devices", fake_devices)
+    monkeypatch.setattr(phonehub, "shell", fake_shell)
+    monkeypatch.setattr(adb, "_run", deny_run)
+
+    assert adb.available() is True
+    assert adb.via_phonehub() is True
+    # 不写端口也能按 IP 命中 PhoneHub 台账
+    assert asyncio.run(adb.connect("192.168.31.223")) == "PEQM00"
+    assert asyncio.run(adb.shell("192.168.31.223", "settings put global http_proxy 192.168.31.200:8888"))
+    assert calls == [("192.168.31.223:5555", "settings put global http_proxy 192.168.31.200:8888")]
+    asyncio.run(adb.set_proxy("192.168.31.223", "192.168.31.200:8888"))
+    assert calls[-2:] == [
+        ("192.168.31.223:5555", "settings put global http_proxy 192.168.31.200:8888"),
+        ("192.168.31.223:5555", "settings get global http_proxy"),
+    ]
+
+
+def test_adb_phonehub_offline_device_raises_hint(monkeypatch):
+    from app import adb_refresh as adb
+    from app import phonehub
+
+    monkeypatch.setenv("PHONEHUB_URL", "https://192.168.31.200:16666")
+    monkeypatch.setenv("PHONEHUB_TOKEN", "pw")
+    reconnected = []
+
+    async def fake_devices():
+        return [{"label": "B03", "serial": "192.168.31.223:5555", "state": "offline",
+                 "model": "", "ip": "192.168.31.223"}]
+
+    async def fake_reconnect():
+        reconnected.append(True)
+
+    monkeypatch.setattr(phonehub, "devices", fake_devices)
+    monkeypatch.setattr(phonehub, "reconnect", fake_reconnect)
+    with pytest.raises(adb.AdbError) as info:
+        asyncio.run(adb.connect("192.168.31.223"))
+    assert "离线" in str(info.value)
+    assert reconnected == [True]
+    with pytest.raises(adb.AdbError) as info2:
+        asyncio.run(adb.connect("192.168.31.250"))
+    assert "找不到" in str(info2.value)
+
+
+def test_adb_resolve_account_address_by_phonehub_label(monkeypatch, tmp_path):
+    import app.main as main
+    from app import phonehub
+    from fastapi import HTTPException
+
+    monkeypatch.setenv("PHONEHUB_URL", "https://192.168.31.200:16666")
+    monkeypatch.setenv("PHONEHUB_TOKEN", "pw")
+    monkeypatch.setattr(main, "store", Store(tmp_path / "state.json", Fernet.generate_key().decode()))
+
+    async def fake_devices():
+        return [
+            {"label": "B03", "serial": "192.168.31.223:5555", "state": "device"},
+            {"label": "B08", "serial": "192.168.31.228:5555", "state": "offline"},
+        ]
+
+    monkeypatch.setattr(phonehub, "devices", fake_devices)
+    named = main.store.add_account(name="B03", carrier="mobile", phone="15960390030",
+                                   credential='{"tel":"15960390030","xk":"x"}')
+    explicit = main.store.add_account(name="B03x", carrier="mobile", phone="15960390031",
+                                      credential='{"tel":"15960390031","xk":"x"}')
+    main.store.update_account(explicit["id"], adb_address="192.168.31.99:5556")
+    missing = main.store.add_account(name="B11", carrier="mobile", phone="15710605665",
+                                     credential='{"tel":"15710605665","xk":"x"}')
+
+    assert asyncio.run(main._resolve_account_address(named)) == "192.168.31.223:5555"
+    assert asyncio.run(main._resolve_account_address(explicit)) == "192.168.31.99:5556"
+    with pytest.raises(HTTPException) as err:
+        asyncio.run(main._resolve_account_address(missing))
+    assert "同名手机" in str(err.value.detail)
+
+    offline = main.store.add_account(name="B08", carrier="mobile", phone="15750795101",
+                                     credential='{"tel":"15750795101","xk":"x"}')
+    with pytest.raises(HTTPException) as err2:
+        asyncio.run(main._resolve_account_address(offline))
+    assert "离线" in str(err2.value.detail)
+
+
+def test_adb_status_exposes_phonehub_block(monkeypatch):
+    import app.main as main
+    from app import phonehub
+
+    monkeypatch.setenv("PHONEHUB_URL", "https://192.168.31.200:16666")
+    monkeypatch.setenv("PHONEHUB_TOKEN", "pw")
+
+    async def fake_devices():
+        return [{"label": "B03", "serial": "192.168.31.223:5555", "state": "device",
+                 "model": "PEQM00", "ip": "192.168.31.223", "battery": 100}]
+
+    monkeypatch.setattr(phonehub, "devices", fake_devices)
+    status = asyncio.run(main.api_adb_status(_token=None))
+    assert status["available"] is True and status["via_phonehub"] is True
+    assert status["phonehub"]["enabled"] is True and status["phonehub"]["ok"] is True
+    assert status["phonehub"]["host"] == "192.168.31.200"
+    assert status["phonehub"]["devices"][0]["label"] == "B03"
+    assert status["phonehub"]["devices"][0]["state"] == "device"
+
+
+def test_adb_status_reports_phonehub_failure(monkeypatch):
+    import app.main as main
+    from app import phonehub
+
+    monkeypatch.setenv("PHONEHUB_URL", "https://192.168.31.200:16666")
+    monkeypatch.setenv("PHONEHUB_TOKEN", "pw")
+
+    async def broken():
+        raise phonehub.PhoneHubError("连不上 PhoneHub（https://192.168.31.200:16666）")
+
+    monkeypatch.setattr(phonehub, "devices", broken)
+    status = asyncio.run(main.api_adb_status(_token=None))
+    assert status["phonehub"]["enabled"] is True
+    assert status["phonehub"]["ok"] is False
+    assert "连不上 PhoneHub" in status["phonehub"]["error"]
+
+
+def test_tap_login_checks_agreement_box_before_login(monkeypatch):
+    from app import adb_refresh as adb
+
+    xml = ('<hierarchy>'
+           '<node class="android.widget.CheckBox" checkable="true" checked="false" '
+           'text="" bounds="[100,400][140,440]"/>'
+           '<node class="android.widget.Button" text="本机号码一键登录" bounds="[100,200][900,300]"/>'
+           '</hierarchy>')
+    sent = []
+
+    async def fake_shell(addr, cmd, timeout=15):
+        sent.append(cmd)
+        if cmd.startswith("uiautomator dump"):
+            return "UI hierchary dumped to: /sdcard/adb_ui.xml"
+        if cmd.startswith("cat "):
+            return xml
+        return ""
+
+    monkeypatch.setattr(adb, "shell", fake_shell)
+    hit = asyncio.run(adb.tap_login("192.168.31.223:5555"))
+    assert "一键登录" in hit
+    taps = [c for c in sent if c.startswith("input tap")]
+    assert taps == ["input tap 120 420", "input tap 500 250"]
+
+
+def test_adb_job_uses_resolve_error_when_no_phone(monkeypatch, tmp_path):
+    import app.main as main
+
+    main.store = Store(tmp_path / "state.json", Fernet.generate_key().decode())
+    acc = main.store.add_account(name="B11", carrier="mobile", phone="15710605665",
+                                 credential='{"tel":"15710605665","xk":"x"}')
+    job = {"running": True, "started_by_job": False, "proxy": "192.168.31.200:8888",
+           "items": [{"account_id": acc["id"], "name": "B11", "phone": "15710605665",
+                      "address": "", "resolve_error": "号码「B11」没填 ADB 地址，PhoneHub 里也没有同名手机",
+                      "model": "", "status": "pending", "message": "",
+                      "credential_before": None, "started_at": None, "finished_at": None}]}
+    asyncio.run(main._run_adb_job(job))
+    assert job["items"][0]["status"] == "failed"
+    assert "同名手机" in job["items"][0]["message"]
+    assert job["summary"] == "成功 0 个，失败 1 个"
+
+
+def test_capture_import_accepts_fresh_credential_for_same_phone(monkeypatch):
+    from tools import auto_login_capture as cap
+
+    monkeypatch.setattr(cap, "ctx", SimpleNamespace(log=SimpleNamespace(
+        info=lambda msg: None, warn=lambda msg: None)), raising=False)
+
+    class Resp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self):
+            return b'{"phone": "13000000000"}'
+
+    calls = []
+    monkeypatch.setattr(cap.urllib.request, "urlopen",
+                        lambda req, timeout=20: calls.append(req.full_url) or Resp())
+    importer = cap.AutoLoginImporter()
+    importer._import("mobile", "a" * 120)
+    importer._import("mobile", "a" * 120)   # 同一份凭证：去重
+    importer._import("mobile", "b" * 120)   # 重新登录后的新凭证：应再次导入
+    importer._import("mobile", "b" * 120)
+    assert calls == [cap.SERVICE_URL, cap.SERVICE_URL]

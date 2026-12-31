@@ -17,6 +17,8 @@ import shutil
 import xml.etree.ElementTree as ET
 from typing import Any
 
+from . import phonehub
+
 ADB_BIN = os.getenv("ADB_BIN", "adb")
 MOBILE_PACKAGE = os.getenv(
     "ADB_MOBILE_PACKAGE", "com.greenpoint.android.mc10086.activity")
@@ -33,8 +35,13 @@ class AdbError(RuntimeError):
 
 
 def available() -> bool:
-    """Whether the adb binary exists in this image."""
-    return shutil.which(ADB_BIN) is not None
+    """可用的手机控制方式：PhoneHub 已配置，或镜像自带 adb。"""
+    return phonehub.enabled() or shutil.which(ADB_BIN) is not None
+
+
+def via_phonehub() -> bool:
+    """当前是否把手机操作交给 PhoneHub（局域网群控平台）。"""
+    return phonehub.enabled()
 
 
 def normalize_address(raw: str) -> str:
@@ -102,9 +109,48 @@ def _connect_hint(output: str) -> str:
     return f"ADB 连接失败：{(_first_line(output) or '手机无响应')[:120]}"
 
 
+def _same_device(device: dict[str, Any], address: str) -> bool:
+    serial = str(device.get("serial") or "").strip()
+    if serial == address:
+        return True
+    # PhoneHub 无线调试随机端口时台账序列号统一显示为 IP:5555，这里按 IP 兜底
+    host = address.rsplit(":", 1)[0]
+    return str(device.get("ip") or "").strip() == host and address.endswith(":5555")
+
+
+async def _connect_via_phonehub(address: str) -> str:
+    try:
+        devices = await phonehub.devices()
+        device = next((d for d in devices if _same_device(d, address)), None)
+        if device is None or str(device.get("state") or "") != "device":
+            # 台账里没有或显示离线时，先让 PhoneHub 立刻巡检重连一次再下结论
+            await phonehub.reconnect()
+            devices = await phonehub.devices()
+            device = next((d for d in devices if _same_device(d, address)), None)
+    except phonehub.PhoneHubError as err:
+        raise AdbError(str(err)) from err
+    if device is None:
+        raise AdbError(
+            f"PhoneHub 里找不到编号/地址为 {address} 的手机：请在 PhoneHub 设备台账里添加这台手机，"
+            "或在本号码的「编辑」里改填 ADB 地址")
+    state = str(device.get("state") or "")
+    if state != "device":
+        if state == "unauthorized":
+            raise AdbError(
+                "手机 ADB 未授权（PhoneHub 显示 unauthorized）：请在手机上点「允许 USB 调试」并勾选始终允许")
+        raise AdbError(
+            "PhoneHub 显示这台手机离线（offline）：请确认手机开着 WiFi、保持充电，且无线调试已开启")
+    model = str(device.get("model") or "")
+    if not model:
+        model = _first_line(await shell(address, "getprop ro.product.model", timeout=8))
+    return model
+
+
 async def connect(address: str) -> str:
     """Connect to a wireless ADB device and return its model name."""
     address = normalize_address(address)
+    if phonehub.enabled():
+        return await _connect_via_phonehub(address)
     _, out = await _run(["connect", address], timeout=12)
     low = out.lower()
     if "connected to" not in low and "already connected" not in low:
@@ -122,6 +168,11 @@ async def connect(address: str) -> str:
 
 async def shell(address: str, command: str, timeout: float = 15) -> str:
     """Run a shell command on the device and return its combined output."""
+    if phonehub.enabled():
+        try:
+            return await phonehub.shell(normalize_address(address), command, timeout=timeout)
+        except phonehub.PhoneHubError as err:
+            raise AdbError(str(err)) from err
     _, out = await _run(["-s", address, "shell", command], timeout=timeout)
     return out
 
@@ -171,8 +222,8 @@ async def launch(address: str) -> None:
         raise AdbError(f"启动中国移动 App 失败：{(_first_line(out) or '无输出')[:100]}")
 
 
-async def _ui_nodes(address: str) -> list[tuple[str, int, int]]:
-    """Dump the current UI hierarchy and return (text, x, y) centers."""
+async def _ui_dump(address: str) -> list[dict[str, Any]]:
+    """Dump the current UI hierarchy, keeping the attributes needed for tapping."""
     await shell(address, "uiautomator dump /sdcard/adb_ui.xml", timeout=18)
     raw = await shell(address, "cat /sdcard/adb_ui.xml", timeout=10)
     start = raw.find("<?xml")
@@ -188,28 +239,55 @@ async def _ui_nodes(address: str) -> list[tuple[str, int, int]]:
         root = ET.fromstring(raw[:end + 1])
     except ET.ParseError:
         return []
-    nodes: list[tuple[str, int, int]] = []
+    nodes: list[dict[str, Any]] = []
     for node in root.iter("node"):
-        text = ((node.get("text") or "") + " " + (node.get("content-desc") or "")).strip()
         match = _BOUNDS_RE.match(node.get("bounds") or "")
-        if text and match:
-            x1, y1, x2, y2 = (int(v) for v in match.groups())
-            nodes.append((text, (x1 + x2) // 2, (y1 + y2) // 2))
+        if not match:
+            continue
+        x1, y1, x2, y2 = (int(v) for v in match.groups())
+        nodes.append({
+            "text": ((node.get("text") or "") + " " + (node.get("content-desc") or "")).strip(),
+            "cls": node.get("class") or "",
+            "checkable": str(node.get("checkable") or "").lower() == "true",
+            "checked": str(node.get("checked") or "").lower() == "true",
+            "x": (x1 + x2) // 2,
+            "y": (y1 + y2) // 2,
+        })
     return nodes
 
 
+def _ui_login_button(nodes: list[dict[str, Any]]) -> dict[str, Any] | None:
+    for keyword in LOGIN_TEXTS:
+        for node in nodes:
+            if keyword in node["text"]:
+                return node
+    return None
+
+
+async def _ui_nodes(address: str) -> list[tuple[str, int, int]]:
+    return [(n["text"], n["x"], n["y"]) for n in await _ui_dump(address) if n["text"]]
+
+
 async def tap_login(address: str) -> str:
-    """Best-effort tap of the one-key login button; returns the tapped text."""
+    """Best-effort tap of the one-key login button; returns the tapped text.
+
+    新版登录页默认不勾选用户协议，直接点「一键登录」只会弹提示，所以先勾选
+    界面上的复选框（checkable 且未选中），再点登录按钮。
+    """
     try:
-        nodes = await _ui_nodes(address)
+        nodes = await _ui_dump(address)
     except AdbError:
         return ""
-    for keyword in LOGIN_TEXTS:
-        for text, x, y in nodes:
-            if keyword in text:
-                await shell(address, f"input tap {x} {y}", timeout=8)
-                return text[:30]
-    return ""
+    hit = _ui_login_button(nodes)
+    if hit is None:
+        return ""
+    for node in nodes:
+        if node["checkable"] and not node["checked"]:
+            await shell(address, f"input tap {node['x']} {node['y']}", timeout=8)
+            await asyncio.sleep(0.4)
+            break
+    await shell(address, f"input tap {hit['x']} {hit['y']}", timeout=8)
+    return hit["text"][:30]
 
 
 async def test_device(address: str) -> dict[str, Any]:
@@ -239,6 +317,13 @@ async def push_cert(address: str, cert_path: str) -> str:
     """Push the mitmproxy CA to the phone and open the security settings page."""
     addr = normalize_address(address)
     await connect(addr)
+    if phonehub.enabled():
+        try:
+            remote = await phonehub.push_file(addr, cert_path)
+        except phonehub.PhoneHubError as err:
+            raise AdbError(str(err)) from err
+        await shell(addr, "am start -a android.settings.SECURITY_SETTINGS", timeout=10)
+        return remote
     rc, out = await _run(["-s", addr, "push", cert_path, CERT_DEST], timeout=25)
     if rc != 0 and "pushed" not in out.lower() and "skipped" not in out.lower():
         raise AdbError(f"推送证书失败：{(_first_line(out) or '未知错误')[:100]}")

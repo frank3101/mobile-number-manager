@@ -5,6 +5,7 @@ handled; credentials go to the loopback service and are never printed.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -256,7 +257,10 @@ class AutoLoginImporter:
                 capture_id: str = "", meta: tuple[str, str, int] | None = None) -> None:
         # 号码未知时不能用 "移动:" 当去重键：否则第一条占位请求成功后，
         # 后续所有未知号码的登录都会被静默吞掉，界面上永远停在「待导入」。
-        key = carrier + ":" + (phone or f"cap:{capture_id or '?'}")
+        # 去重键带上凭证摘要：同一次登录重复回调只导入一次，但同一个号重新
+        # 登录产生的新凭证（如自动重抓）仍能再次导入。
+        digest = hashlib.sha1(credential.encode("utf-8", "replace")).hexdigest()[:12]
+        key = carrier + ":" + (phone or f"cap:{capture_id or '?'}") + ":" + digest
         if key in self.imported:
             return
         payload = json.dumps({"carrier": carrier, "credential": credential,

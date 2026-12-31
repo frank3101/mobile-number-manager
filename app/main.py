@@ -18,7 +18,7 @@ from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import adb_refresh
+from . import adb_refresh, phonehub
 from .accounts import AccountService, LABELS
 from .carriers.base import CarrierError
 from .containerctl import capture_status, docker_available, set_capture
@@ -985,13 +985,45 @@ async def api_capture_cert() -> FileResponse:
 
 # ------------------------------------------------------------ ADB auto refresh
 
+async def _phonehub_view() -> dict[str, Any]:
+    """Panel status block for the optional PhoneHub phone-control backend."""
+    enabled = phonehub.enabled()
+    view: dict[str, Any] = {
+        "enabled": enabled,
+        "url": phonehub.url() if enabled else "",
+        "host": phonehub.host() if enabled else "",
+        "ok": False,
+        "error": "",
+        "devices": [],
+    }
+    if not enabled:
+        return view
+    try:
+        devices = await phonehub.devices()
+    except phonehub.PhoneHubError as err:
+        view["error"] = str(err)
+        return view
+    view["ok"] = True
+    view["devices"] = [{
+        "label": str(d.get("label") or ""),
+        "serial": str(d.get("serial") or ""),
+        "state": str(d.get("state") or ""),
+        "model": str(d.get("model") or ""),
+        "ip": str(d.get("ip") or ""),
+        "battery": d.get("battery"),
+    } for d in devices]
+    return view
+
+
 @app.get("/api/capture/adb/status")
 async def api_adb_status(_token: None = Depends(require_token)) -> dict[str, Any]:
-    """Whether ADB is available and the current/last auto-refresh job."""
+    """Whether phone control is available and the current/last auto-refresh job."""
     return {
         "available": adb_refresh.available(),
+        "via_phonehub": adb_refresh.via_phonehub(),
         "package": adb_refresh.MOBILE_PACKAGE,
         "max_age_days": _adb_env_int("ADB_MAX_AGE_DAYS", 11, 1, 60),
+        "phonehub": await _phonehub_view(),
         "job": _adb_public(adb_job),
     }
 
@@ -1000,38 +1032,63 @@ def _require_adb() -> None:
     if not adb_refresh.available():
         raise HTTPException(
             status_code=400,
-            detail="当前镜像未安装 adb，请先在 NAS 拉取最新镜像并重建容器")
+            detail="当前镜像未安装 adb，且未配置 PhoneHub：请先更新镜像，或在容器环境变量里配置 PHONEHUB_URL / PHONEHUB_TOKEN")
 
 
-def _account_adb_address(account: dict[str, Any]) -> str:
+async def _resolve_account_address(account: dict[str, Any]) -> str:
+    """号码对应手机：优先手工填写的 ADB 地址，否则按号码名匹配 PhoneHub 设备编号。"""
     address = _clean_adb_address(account.get("adb_address"))
-    if not address:
-        raise HTTPException(
-            status_code=400,
-            detail="这个号码还没填 ADB 地址：请点该号码的「编辑」，填上手机的 ADB 地址（如 192.168.31.101:5555）")
-    return address
+    if address:
+        return address
+    if phonehub.enabled():
+        try:
+            devices = await phonehub.devices()
+        except phonehub.PhoneHubError as err:
+            raise HTTPException(status_code=400, detail=str(err)) from err
+        name = str(account.get("name") or "").strip()
+        device = next((d for d in devices
+                       if str(d.get("label") or "").strip().lower() == name.lower()), None)
+        if device is None:
+            raise HTTPException(
+                status_code=400,
+                detail=(f"号码「{name}」没填 ADB 地址，PhoneHub 里也没有同名手机：请在 PhoneHub 里"
+                        f"添加编号为「{name}」的手机，或在本号码「编辑」里填 ADB 地址"))
+        state = str(device.get("state") or "")
+        if state != "device":
+            raise HTTPException(
+                status_code=400,
+                detail=(f"PhoneHub 里手机「{name}」当前离线或未授权（{state or 'offline'}）："
+                        "请先检查手机 WiFi、充电和无线调试是否正常"))
+        try:
+            return adb_refresh.normalize_address(str(device.get("serial") or device.get("ip") or ""))
+        except ValueError as err:
+            raise HTTPException(status_code=400, detail=str(err)) from err
+    raise HTTPException(
+        status_code=400,
+        detail="这个号码还没填 ADB 地址：请点该号码的「编辑」，填上手机的 ADB 地址（如 192.168.31.101:5555）")
 
 
 @app.post("/api/capture/adb/test")
 async def api_adb_test(body: AdbAccountIn,
                        _token: None = Depends(require_token)) -> dict[str, Any]:
-    """Probe one phone over ADB: model, Android version, App installed, screen state."""
+    """Probe one phone: model, Android version, App installed, screen state."""
     _require_adb()
     account = store.account(body.account_id)
     if not account:
         raise HTTPException(status_code=404, detail="账号不存在")
-    address = _account_adb_address(account)
+    address = await _resolve_account_address(account)
     try:
         info = await adb_refresh.test_device(address)
     except adb_refresh.AdbError as err:
         raise HTTPException(status_code=400, detail=str(err)) from err
     tip = "屏幕已点亮" if info.get("awake") else "屏幕当前熄灭（任务会自动唤醒）"
     proxy_note = f"，当前代理 {info['proxy']}" if info.get("proxy") else ""
+    via = "已通过 PhoneHub 连通" if adb_refresh.via_phonehub() else "已连通"
     return {
         "ok": True,
         "info": info,
-        "message": (f"已连通 {info.get('model') or '未知机型'}"
-                    f"（Android {info.get('android') or '?'}），中国移动 App 已安装，{tip}{proxy_note}"),
+        "message": (f"{via} {info.get('address') or address}（{info.get('model') or '未知机型'}"
+                    f"，Android {info.get('android') or '?'}），中国移动 App 已安装，{tip}{proxy_note}"),
     }
 
 
@@ -1043,7 +1100,7 @@ async def api_adb_push_cert(body: AdbAccountIn,
     account = store.account(body.account_id)
     if not account:
         raise HTTPException(status_code=404, detail="账号不存在")
-    address = _account_adb_address(account)
+    address = await _resolve_account_address(account)
     cert_path = _capture_cert_path()
     if cert_path is None:
         raise HTTPException(
@@ -1068,8 +1125,11 @@ async def api_adb_refresh(body: AdbRefreshIn, request: Request,
     _require_adb()
     if adb_job and adb_job.get("running"):
         raise HTTPException(status_code=409, detail="已有自动重抓任务在运行，请等它结束")
-    proxy_host = (body.proxy_host or "").strip() or (request.url.hostname or "").strip()
-    proxy_host = proxy_host.strip("[]")
+    proxy_host = (body.proxy_host or "").strip()
+    if not proxy_host and phonehub.enabled():
+        # 用 PhoneHub 控制手机时，PhoneHub 地址里的 IP 通常就是 NAS 局域网 IP
+        proxy_host = phonehub.host()
+    proxy_host = (proxy_host or (request.url.hostname or "")).strip().strip("[]")
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.\-]{0,80}", proxy_host):
         raise HTTPException(
             status_code=400,
@@ -1090,10 +1150,16 @@ async def api_adb_refresh(body: AdbRefreshIn, request: Request,
         if not selected:
             raise HTTPException(
                 status_code=400, detail="没有到期的中国移动凭证；如需强刷请在列表里勾选号码")
-    if not any(str(a.get("adb_address") or "").strip() for a in selected):
+    resolved: list[tuple[dict[str, Any], str, str]] = []
+    for account in selected:
+        try:
+            resolved.append((account, await _resolve_account_address(account), ""))
+        except HTTPException as err:
+            resolved.append((account, "", str(err.detail)))
+    if not any(address for _account, address, _error in resolved):
         raise HTTPException(
             status_code=400,
-            detail="所选号码都没填 ADB 地址：请先点号码的「编辑」填写手机的 ADB 地址")
+            detail=resolved[0][2] or "所选号码都没有可用的手机（请填 ADB 地址或在 PhoneHub 添加同名手机）")
 
     container = await capture_status()
     if not container.get("available"):
@@ -1111,14 +1177,15 @@ async def api_adb_refresh(body: AdbRefreshIn, request: Request,
         "account_id": a["id"],
         "name": a.get("name") or "",
         "phone": a.get("phone") or "",
-        "address": str(a.get("adb_address") or "").strip(),
+        "address": address,
+        "resolve_error": error,
         "model": "",
         "status": "pending",
         "message": "等待中",
         "credential_before": a.get("credential_set_at"),
         "started_at": None,
         "finished_at": None,
-    } for a in selected]
+    } for a, address, error in resolved]
     adb_job = {
         "id": uuid.uuid4().hex[:8],
         "running": True,
@@ -1145,8 +1212,8 @@ async def _wait_adb_capture(item: dict[str, Any], timeout: float) -> bool:
         account = store.account(item["account_id"]) or {}
         if account.get("credential_set_at") != item.get("credential_before"):
             return True
-        # 登录页停留时，尝试点一次「一键登录 / 本机号码」；点不到就等用户远程控制。
-        if clicked < 2 and time.monotonic() - started >= 8 + clicked * 12:
+        # 登录页停留时，尝试点「一键登录 / 本机号码」（先勾协议）；点不到就等用户远程控制。
+        if clicked < 3 and time.monotonic() - started >= 7 + clicked * 9:
             clicked += 1
             try:
                 hit = await adb_refresh.tap_login(item["address"])
@@ -1161,7 +1228,7 @@ async def _run_adb_job(job: dict[str, Any]) -> None:
     """Execute one auto-refresh job: one phone at a time, always restore its proxy."""
     ok_count = 0
     fail_count = 0
-    timeout = float(_adb_env_int("ADB_CAPTURE_TIMEOUT", 45, 10, 180))
+    timeout = float(_adb_env_int("ADB_CAPTURE_TIMEOUT", 60, 10, 180))
     try:
         if job.get("started_by_job"):
             # 容器刚启动，等 mitmweb 把 8888 端口和插件挂好。
@@ -1176,7 +1243,8 @@ async def _run_adb_job(job: dict[str, Any]) -> None:
             raw_address = item.get("address") or ""
             if not raw_address:
                 item["status"] = "failed"
-                item["message"] = "未填写 ADB 地址（编辑该号码填写，如 192.168.31.101:5555）"
+                item["message"] = item.get("resolve_error") or (
+                    "未填写 ADB 地址（编辑该号码填写，如 192.168.31.101:5555）")
                 item["finished_at"] = time.time()
                 fail_count += 1
                 continue
@@ -1185,7 +1253,8 @@ async def _run_adb_job(job: dict[str, Any]) -> None:
             try:
                 address = adb_refresh.normalize_address(raw_address)
                 item["address"] = address
-                item["message"] = "连接手机 ADB…"
+                item["message"] = ("通过 PhoneHub 连接手机…" if adb_refresh.via_phonehub()
+                                   else "连接手机 ADB…")
                 item["model"] = await adb_refresh.connect(address)
                 item["message"] = "唤醒屏幕并设置代理…"
                 await adb_refresh.wake(address)
@@ -1202,7 +1271,8 @@ async def _run_adb_job(job: dict[str, Any]) -> None:
                 else:
                     item["status"] = "failed"
                     item["message"] = ("没抓到登录请求：请确认这台手机已装证书（第 2 步）、"
-                                       "App 已登录本机号码；必要时用远程控制点一下「一键登录」后再试")
+                                       "App 已登录本机号码，并在抓包期间看一眼手机界面"
+                                       "（验证码/风控验证/弹窗需要人工处理）")
                     fail_count += 1
             except adb_refresh.AdbError as err:
                 item["status"] = "failed"

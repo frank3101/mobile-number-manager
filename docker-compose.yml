@@ -21,6 +21,10 @@ services:
       API_TOKEN: "${API_TOKEN:-}"
       STATE_KEY: "${STATE_KEY:-}"
       PROXY: "${PROXY:-}"
+      # PhoneHub 局域网手机控制（可选）：配置后自动重抓由 PhoneHub 操作手机，按号码名自动匹配设备编号
+      PHONEHUB_URL: "${PHONEHUB_URL:-}"
+      PHONEHUB_TOKEN: "${PHONEHUB_TOKEN:-}"
+      PHONEHUB_VERIFY_TLS: "${PHONEHUB_VERIFY_TLS:-false}"
 
   # 手机代理抓包容器：默认不随 docker compose up -d 启动（profiles 隔离）。
   # 平时保持停止，需要抓包时在面板「抓包助手」里点「启动抓包容器」即可。
