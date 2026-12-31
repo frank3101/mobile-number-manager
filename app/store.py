@@ -135,6 +135,7 @@ class Store:
             "monthly_fee": 0,
             "carrier": carrier,
             "phone": phone,
+            "adb_address": "",
             "credential": self._encode_secret(credential),
             "password": self._encode_secret(password),
             "credential_set_at": credential_set_at or (now if credential else None),
@@ -187,14 +188,18 @@ class Store:
         account = self.account(account_id)
         if not account:
             raise KeyError(account_id)
-        for key in ("name", "owner_name", "phone", "interval_minutes", "enabled"):
+        for key in ("name", "owner_name", "phone", "interval_minutes", "enabled",
+                    "adb_address"):
             if key in fields and fields[key] is not None:
-                account[key] = str(fields[key]).strip() if key in ("name", "owner_name", "phone") else fields[key]
+                account[key] = str(fields[key]).strip() if key in (
+                    "name", "owner_name", "phone", "adb_address") else fields[key]
         if fields.get("monthly_fee") is not None:
             account["monthly_fee"] = max(0.0, min(100000.0, float(fields["monthly_fee"])))
         if fields.get("credential"):
             account["credential"] = self._encode_secret(fields["credential"].strip())
             account["credential_set_at"] = NOW()
+            # 新凭证配新会话：旧 JSESSIONID 属于旧登录，留着只会先白撞一次 410000。
+            account["mobile_session"] = ""
             if account.get("carrier") == "unicom":
                 # Imported App credentials carry their own appId/device binding.
                 account["token"] = ""
@@ -292,6 +297,7 @@ class Store:
             "monthly_fee": float(account.get("monthly_fee") or 0),
             "carrier": account.get("carrier"),
             "phone": account.get("phone") or "",
+            "adb_address": str(account.get("adb_address") or ""),
             "enabled": bool(account.get("enabled", True)),
             "status": account.get("status") or "pending",
             "last_error": account.get("last_error") or "",

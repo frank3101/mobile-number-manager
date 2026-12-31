@@ -1199,3 +1199,190 @@ def test_store_mobile_session_encrypted(tmp_path):
     assert "secret-cookie" not in raw
     assert store.account_mobile_session(account) == "JSESSIONID=secret-cookie"
     assert store.account_mobile_session({"mobile_session": ""}) == ""
+
+
+# ---------------------------------------------------------------- ADB refresh
+
+def test_adb_address_normalization():
+    from app import adb_refresh as adb
+
+    assert adb.normalize_address("192.168.31.101") == "192.168.31.101:5555"
+    assert adb.normalize_address(" 192.168.31.101:5556 ") == "192.168.31.101:5556"
+    assert adb.normalize_address("adb://192.168.31.101") == "192.168.31.101:5555"
+    with pytest.raises(ValueError):
+        adb.normalize_address("http://192.168.31.101")
+    with pytest.raises(ValueError):
+        adb.normalize_address("192.168.31.101:70000")
+    with pytest.raises(ValueError):
+        adb.normalize_address("")
+
+
+def test_store_adb_address_and_clears_session_on_new_credential(tmp_path):
+    key = Fernet.generate_key().decode()
+    store = Store(tmp_path / "state.json", key)
+    account = store.add_account(
+        name="M", carrier="mobile", phone="13800138000",
+        credential='{"tel":"13800138000","xk":"old"}')
+    store.set_account_mobile_session(account, "JSESSIONID=old")
+    account = store.update_account(account["id"], adb_address="192.168.31.101:5560")
+    assert store.account_view(account)["adb_address"] == "192.168.31.101:5560"
+    assert store.account_mobile_session(account) == "JSESSIONID=old"
+    store.update_account(account["id"], credential='{"tel":"13800138000","xk":"new"}')
+    # 新凭证不能再沿用旧登录的 JSESSIONID
+    assert store.account_mobile_session(account) == ""
+    assert store.account_view(account)["adb_address"] == "192.168.31.101:5560"
+
+
+def test_adb_account_needs_refresh_rules():
+    import app.main as main
+    from datetime import datetime, timezone
+
+    assert main._adb_account_needs_refresh(
+        {"carrier": "mobile", "last_error": "autoLogin 213245 登录已过期"}, 11)
+    assert main._adb_account_needs_refresh(
+        {"carrier": "mobile", "status": "auth_expired"}, 11)
+    assert main._adb_account_needs_refresh(
+        {"carrier": "mobile", "status": "healthy",
+         "credential_set_at": "2020-01-01T00:00:00Z"}, 11)
+    assert not main._adb_account_needs_refresh(
+        {"carrier": "unicom", "status": "auth_expired"}, 11)
+    assert not main._adb_account_needs_refresh(
+        {"carrier": "mobile", "status": "healthy",
+         "credential_set_at": datetime.now(timezone.utc).isoformat()}, 11)
+
+
+def test_adb_tap_login_finds_one_key_button(monkeypatch):
+    from app import adb_refresh as adb
+
+    xml = ('<hierarchy><node text="本机号码一键登录" bounds="[100,200][900,300]"/>'
+           '<node text="同意" bounds="[0,0][10,10]"/></hierarchy>')
+    sent = []
+
+    async def fake_shell(addr, cmd, timeout=15):
+        sent.append(cmd)
+        if cmd.startswith("uiautomator dump"):
+            return "UI hierchary dumped to: /sdcard/adb_ui.xml"
+        if cmd.startswith("cat "):
+            return xml
+        return ""
+
+    monkeypatch.setattr(adb, "shell", fake_shell)
+    hit = asyncio.run(adb.tap_login("192.168.31.101:5555"))
+    assert "一键登录" in hit
+    assert any(c.startswith("input tap 500 250") for c in sent)
+    assert not any("同意" in c and c.startswith("input tap") for c in sent)
+
+
+def _adb_test_setup(monkeypatch, tmp_path):
+    import app.main as main
+    from app import adb_refresh as adb
+
+    key = Fernet.generate_key().decode()
+    main.store = Store(tmp_path / "state.json", key)
+    acc = main.store.add_account(
+        name="B03", carrier="mobile", phone="15960390030",
+        credential='{"tel":"15960390030","xk":"old"}')
+    main.store.update_account(acc["id"], adb_address="192.168.31.101")
+    main.store.account(acc["id"]).update(status="auth_expired", last_error="autoLogin 213245")
+    main.store.account(acc["id"])["credential_set_at"] = "2026-12-19T18:18:48Z"
+    main.store.save()
+    monkeypatch.setattr(main, "ADB_POLL_SECONDS", 0.01)
+    return main, adb, acc
+
+
+def test_adb_job_success_sets_and_clears_proxy(monkeypatch, tmp_path):
+    main, adb, acc = _adb_test_setup(monkeypatch, tmp_path)
+    calls = []
+
+    async def fake_connect(addr):
+        calls.append(("connect", addr))
+        return "Pixel 6"
+
+    async def fake_wake(addr):
+        calls.append(("wake", addr))
+
+    async def fake_set_proxy(addr, proxy):
+        calls.append(("set_proxy", addr, proxy))
+
+    async def fake_clear_proxy(addr):
+        calls.append(("clear_proxy", addr))
+
+    async def fake_force_stop(addr):
+        calls.append(("force_stop", addr))
+
+    async def fake_launch(addr):
+        calls.append(("launch", addr))
+        main.store.update_account(acc["id"], credential='{"tel":"15960390030","xk":"new"}')
+
+    async def fake_tap(addr):
+        return ""
+
+    for name, fn in (("connect", fake_connect), ("wake", fake_wake),
+                     ("set_proxy", fake_set_proxy), ("clear_proxy", fake_clear_proxy),
+                     ("force_stop", fake_force_stop), ("launch", fake_launch),
+                     ("tap_login", fake_tap)):
+        monkeypatch.setattr(adb, name, fn)
+    job = {"running": True, "started_by_job": False, "proxy": "192.168.31.200:8888",
+           "items": [{"account_id": acc["id"], "name": "B03", "phone": "15960390030",
+                      "address": "192.168.31.101", "model": "", "status": "pending",
+                      "message": "", "credential_before": "2026-12-19T18:18:48Z",
+                      "started_at": None, "finished_at": None}]}
+    asyncio.run(main._run_adb_job(job))
+    assert job["running"] is False
+    assert job["items"][0]["status"] == "success", job["items"][0]["message"]
+    assert job["items"][0]["model"] == "Pixel 6"
+    assert ("set_proxy", "192.168.31.101:5555", "192.168.31.200:8888") in calls
+    assert calls.index(("set_proxy", "192.168.31.101:5555", "192.168.31.200:8888")) \
+        < calls.index(("clear_proxy", "192.168.31.101:5555"))
+    assert job["summary"] == "成功 1 个，失败 0 个"
+    assert any(e["event"] == "adb_refresh_done" for e in main.store.data["events"])
+
+
+def test_adb_job_proxy_failure_marks_failed(monkeypatch, tmp_path):
+    main, adb, acc = _adb_test_setup(monkeypatch, tmp_path)
+    calls = []
+
+    async def fake_connect(addr):
+        return "Pixel 6"
+
+    async def fake_wake(addr):
+        return None
+
+    async def fake_set_proxy(addr, proxy):
+        raise adb.AdbError("设置手机代理失败（读回 空），手机可能限制了 ADB 修改系统设置")
+
+    async def fake_clear_proxy(addr):
+        calls.append(("clear_proxy", addr))
+
+    async def fake_force_stop(addr):
+        calls.append(("force_stop", addr))
+
+    async def fake_launch(addr):
+        calls.append(("launch", addr))
+
+    async def fake_tap(addr):
+        return ""
+
+    for name, fn in (("connect", fake_connect), ("wake", fake_wake),
+                     ("set_proxy", fake_set_proxy), ("clear_proxy", fake_clear_proxy),
+                     ("force_stop", fake_force_stop), ("launch", fake_launch),
+                     ("tap_login", fake_tap)):
+        monkeypatch.setattr(adb, name, fn)
+    job = {"running": True, "started_by_job": False, "proxy": "192.168.31.200:8888",
+           "items": [{"account_id": acc["id"], "name": "B03", "phone": "15960390030",
+                      "address": "", "model": "", "status": "pending", "message": "",
+                      "credential_before": "2026-12-19T18:18:48Z",
+                      "started_at": None, "finished_at": None},
+                     {"account_id": acc["id"], "name": "B09", "phone": "14759225855",
+                      "address": "192.168.31.102", "model": "", "status": "pending",
+                      "message": "", "credential_before": "2026-12-19T18:18:48Z",
+                      "started_at": None, "finished_at": None}]}
+    asyncio.run(main._run_adb_job(job))
+    first, second = job["items"]
+    assert first["status"] == "failed" and "ADB 地址" in first["message"]
+    assert second["status"] == "failed" and "设置手机代理失败" in second["message"]
+    # 代理没设成功就不该去清代理；launch 也不应执行
+    assert ("clear_proxy", "192.168.31.102:5555") not in calls
+    assert ("launch", "192.168.31.102:5555") not in calls
+    assert ("force_stop", "192.168.31.102:5555") in calls
+    assert job["summary"] == "成功 0 个，失败 2 个"

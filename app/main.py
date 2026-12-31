@@ -7,7 +7,9 @@ import logging
 import os
 import re
 import time
+import uuid
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +18,7 @@ from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from . import adb_refresh
 from .accounts import AccountService, LABELS
 from .carriers.base import CarrierError
 from .containerctl import capture_status, docker_available, set_capture
@@ -42,6 +45,60 @@ service: AccountService
 scheduler_task: asyncio.Task | None = None
 account_locks: dict[str, asyncio.Lock] = {}
 _seen_wecom_messages: set[str] = set()
+# 自动重抓（ADB）任务：单任务顺序执行，状态供面板轮询。
+ADB_POLL_SECONDS = 2.0
+adb_job: dict[str, Any] | None = None
+adb_job_task: asyncio.Task | None = None
+
+
+def _adb_env_int(name: str, default: int, low: int, high: int) -> int:
+    try:
+        return max(low, min(high, int(os.getenv(name, str(default)))))
+    except ValueError:
+        return default
+
+
+def _adb_public(job: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not job:
+        return None
+    data = {key: value for key, value in job.items() if not key.startswith("_")}
+    data["items"] = [dict(item) for item in job.get("items", [])]
+    return data
+
+
+def _age_days(ts: Any) -> float | None:
+    raw = str(ts or "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return (datetime.now(timezone.utc) - parsed).total_seconds() / 86400.0
+
+
+def _adb_account_needs_refresh(account: dict[str, Any], max_age_days: float) -> bool:
+    """默认勾选逻辑：213245 登录过期、凭证失效、或凭证已超过预估有效期。"""
+    if account.get("carrier") != "mobile":
+        return False
+    if "213245" in str(account.get("last_error") or ""):
+        return True
+    if account.get("status") == "auth_expired":
+        return True
+    age = _age_days(account.get("credential_set_at"))
+    return age is not None and age >= max_age_days
+
+
+def _clean_adb_address(raw: Any) -> str:
+    value = str(raw or "").strip()
+    if not value:
+        return ""
+    try:
+        return adb_refresh.normalize_address(value)
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=str(err)) from err
 
 
 def now_iso() -> str:
@@ -224,6 +281,7 @@ class AccountIn(BaseModel):
     credential: str = Field(default="", max_length=8000)
     password: str = Field(default="", max_length=100)
     interval_minutes: int | None = Field(default=None, ge=30, le=1440)
+    adb_address: str | None = Field(default=None, max_length=64)
 
 
 class AccountUpdate(BaseModel):
@@ -235,6 +293,16 @@ class AccountUpdate(BaseModel):
     password: str | None = Field(default=None, max_length=100)
     interval_minutes: int | None = Field(default=None, ge=30, le=1440)
     enabled: bool | None = None
+    adb_address: str | None = Field(default=None, max_length=64)
+
+
+class AdbRefreshIn(BaseModel):
+    account_ids: list[str] | None = None
+    proxy_host: str = Field(default="", max_length=100)
+
+
+class AdbAccountIn(BaseModel):
+    account_id: str = Field(..., max_length=64)
 
 
 class CookieIn(BaseModel):
@@ -449,11 +517,15 @@ async def api_add_account(body: AccountIn,
     # 电信走短信验证码登录、联通走 App 凭证导入，因此允许在还没有密码/凭证时先保存，
     # 等登录材料就绪后再查询；否则一保存就会被问到“服务密码”而存不进去。
     needs_login = body.carrier != "mobile" and not body.password and not credential
+    adb_addr = _clean_adb_address(body.adb_address)
     account = store.add_account(
         name=body.name or f"{LABELS[body.carrier]} {mask_phone(phone)}",
         carrier=body.carrier, phone=phone, credential=credential,
         password=body.password, owner_name=body.owner_name.strip(),
         monthly_fee=body.monthly_fee, interval_minutes=body.interval_minutes)
+    if adb_addr:
+        account["adb_address"] = adb_addr
+        store.save()
     store.event("account_added", f"添加 {LABELS[body.carrier]} {mask_phone(phone)}")
     if needs_login:
         account.update(status="pending", fail_streak=0, last_error="",
@@ -475,6 +547,8 @@ async def api_update_account(account_id: str, body: AccountUpdate,
     account = store.account(account_id)
     if not account:
         raise HTTPException(status_code=404, detail="账号不存在")
+    if "adb_address" in fields:
+        fields["adb_address"] = _clean_adb_address(fields.get("adb_address"))
     if fields.get("credential"):
         carrier = str(account.get("carrier") or "")
         fields["credential"], fields["phone"] = validate_credential(
@@ -907,3 +981,265 @@ async def api_capture_cert() -> FileResponse:
     return FileResponse(
         path, filename="mitmproxy-ca-cert.pem",
         media_type="application/x-x509-ca-cert")
+
+
+# ------------------------------------------------------------ ADB auto refresh
+
+@app.get("/api/capture/adb/status")
+async def api_adb_status(_token: None = Depends(require_token)) -> dict[str, Any]:
+    """Whether ADB is available and the current/last auto-refresh job."""
+    return {
+        "available": adb_refresh.available(),
+        "package": adb_refresh.MOBILE_PACKAGE,
+        "max_age_days": _adb_env_int("ADB_MAX_AGE_DAYS", 11, 1, 60),
+        "job": _adb_public(adb_job),
+    }
+
+
+def _require_adb() -> None:
+    if not adb_refresh.available():
+        raise HTTPException(
+            status_code=400,
+            detail="当前镜像未安装 adb，请先在 NAS 拉取最新镜像并重建容器")
+
+
+def _account_adb_address(account: dict[str, Any]) -> str:
+    address = _clean_adb_address(account.get("adb_address"))
+    if not address:
+        raise HTTPException(
+            status_code=400,
+            detail="这个号码还没填 ADB 地址：请点该号码的「编辑」，填上手机的 ADB 地址（如 192.168.31.101:5555）")
+    return address
+
+
+@app.post("/api/capture/adb/test")
+async def api_adb_test(body: AdbAccountIn,
+                       _token: None = Depends(require_token)) -> dict[str, Any]:
+    """Probe one phone over ADB: model, Android version, App installed, screen state."""
+    _require_adb()
+    account = store.account(body.account_id)
+    if not account:
+        raise HTTPException(status_code=404, detail="账号不存在")
+    address = _account_adb_address(account)
+    try:
+        info = await adb_refresh.test_device(address)
+    except adb_refresh.AdbError as err:
+        raise HTTPException(status_code=400, detail=str(err)) from err
+    tip = "屏幕已点亮" if info.get("awake") else "屏幕当前熄灭（任务会自动唤醒）"
+    proxy_note = f"，当前代理 {info['proxy']}" if info.get("proxy") else ""
+    return {
+        "ok": True,
+        "info": info,
+        "message": (f"已连通 {info.get('model') or '未知机型'}"
+                    f"（Android {info.get('android') or '?'}），中国移动 App 已安装，{tip}{proxy_note}"),
+    }
+
+
+@app.post("/api/capture/adb/cert")
+async def api_adb_push_cert(body: AdbAccountIn,
+                            _token: None = Depends(require_token)) -> dict[str, Any]:
+    """Push the mitmproxy CA to the phone and open the CA-install settings page."""
+    _require_adb()
+    account = store.account(body.account_id)
+    if not account:
+        raise HTTPException(status_code=404, detail="账号不存在")
+    address = _account_adb_address(account)
+    cert_path = _capture_cert_path()
+    if cert_path is None:
+        raise HTTPException(
+            status_code=404,
+            detail="证书尚未生成：请先在抓包助手点「启动抓包容器」，等约 10 秒后再推")
+    try:
+        dest = await adb_refresh.push_cert(address, str(cert_path))
+    except adb_refresh.AdbError as err:
+        raise HTTPException(status_code=400, detail=str(err)) from err
+    return {
+        "ok": True,
+        "message": (f"证书已推到手机 {dest}，并已打开系统安全设置。请用远程控制进入"
+                    "「加密与凭据 → 安装证书 → CA 证书」选择该文件确认（每台只需一次）"),
+    }
+
+
+@app.post("/api/capture/adb/refresh")
+async def api_adb_refresh(body: AdbRefreshIn, request: Request,
+                          _token: None = Depends(require_token)) -> dict[str, Any]:
+    """Start a sequential re-capture job over ADB (auto starts/stops the capture container)."""
+    global adb_job, adb_job_task
+    _require_adb()
+    if adb_job and adb_job.get("running"):
+        raise HTTPException(status_code=409, detail="已有自动重抓任务在运行，请等它结束")
+    proxy_host = (body.proxy_host or "").strip() or (request.url.hostname or "").strip()
+    proxy_host = proxy_host.strip("[]")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.\-]{0,80}", proxy_host):
+        raise HTTPException(
+            status_code=400,
+            detail="「手机要连的抓包地址」请填 NAS 的局域网 IP（例如 192.168.31.200）")
+
+    if body.account_ids:
+        selected: list[dict[str, Any]] = []
+        for account_id in body.account_ids:
+            account = store.account(account_id)
+            if account and account.get("carrier") == "mobile" and account not in selected:
+                selected.append(account)
+        if not selected:
+            raise HTTPException(status_code=400, detail="请选择要重抓的中国移动号码")
+    else:
+        max_age = _adb_env_int("ADB_MAX_AGE_DAYS", 11, 1, 60)
+        selected = [a for a in store.accounts()
+                    if a.get("carrier") == "mobile" and _adb_account_needs_refresh(a, max_age)]
+        if not selected:
+            raise HTTPException(
+                status_code=400, detail="没有到期的中国移动凭证；如需强刷请在列表里勾选号码")
+    if not any(str(a.get("adb_address") or "").strip() for a in selected):
+        raise HTTPException(
+            status_code=400,
+            detail="所选号码都没填 ADB 地址：请先点号码的「编辑」填写手机的 ADB 地址")
+
+    container = await capture_status()
+    if not container.get("available"):
+        raise HTTPException(
+            status_code=400, detail=container.get("message") or "Docker 不可用，无法联动抓包容器")
+    started = False
+    if not container.get("running"):
+        result = await set_capture("start")
+        if not result.get("running"):
+            raise HTTPException(status_code=400, detail=result.get("message") or "启动抓包容器失败")
+        started = True
+
+    port = _capture_port("CAPTURE_PROXY_PORT", 8888)
+    items = [{
+        "account_id": a["id"],
+        "name": a.get("name") or "",
+        "phone": a.get("phone") or "",
+        "address": str(a.get("adb_address") or "").strip(),
+        "model": "",
+        "status": "pending",
+        "message": "等待中",
+        "credential_before": a.get("credential_set_at"),
+        "started_at": None,
+        "finished_at": None,
+    } for a in selected]
+    adb_job = {
+        "id": uuid.uuid4().hex[:8],
+        "running": True,
+        "started_by_job": started,
+        "proxy_host": proxy_host,
+        "proxy": f"{proxy_host}:{port}",
+        "items": items,
+        "started_at": time.time(),
+        "finished_at": None,
+        "summary": "",
+    }
+    store.event("adb_refresh_started",
+                f"开始自动重抓 {len(items)} 个移动号码（手机代理 {adb_job['proxy']}）")
+    adb_job_task = asyncio.create_task(_run_adb_job(adb_job))
+    return {"job": _adb_public(adb_job)}
+
+
+async def _wait_adb_capture(item: dict[str, Any], timeout: float) -> bool:
+    """Wait until the account's credential is replaced by the capture addon."""
+    started = time.monotonic()
+    clicked = 0
+    while time.monotonic() - started < timeout:
+        await asyncio.sleep(ADB_POLL_SECONDS)
+        account = store.account(item["account_id"]) or {}
+        if account.get("credential_set_at") != item.get("credential_before"):
+            return True
+        # 登录页停留时，尝试点一次「一键登录 / 本机号码」；点不到就等用户远程控制。
+        if clicked < 2 and time.monotonic() - started >= 8 + clicked * 12:
+            clicked += 1
+            try:
+                hit = await adb_refresh.tap_login(item["address"])
+            except Exception:  # noqa: BLE001 - 点击只是锦上添花
+                hit = ""
+            if hit:
+                item["message"] = f"已点击「{hit}」，等待抓到登录请求…"
+    return False
+
+
+async def _run_adb_job(job: dict[str, Any]) -> None:
+    """Execute one auto-refresh job: one phone at a time, always restore its proxy."""
+    ok_count = 0
+    fail_count = 0
+    timeout = float(_adb_env_int("ADB_CAPTURE_TIMEOUT", 45, 10, 180))
+    try:
+        if job.get("started_by_job"):
+            # 容器刚启动，等 mitmweb 把 8888 端口和插件挂好。
+            await asyncio.sleep(8)
+        for item in job["items"]:
+            if job.get("cancel"):
+                item["status"] = "skipped"
+                item["message"] = "已取消"
+                continue
+            item["status"] = "running"
+            item["started_at"] = time.time()
+            raw_address = item.get("address") or ""
+            if not raw_address:
+                item["status"] = "failed"
+                item["message"] = "未填写 ADB 地址（编辑该号码填写，如 192.168.31.101:5555）"
+                item["finished_at"] = time.time()
+                fail_count += 1
+                continue
+            address = ""
+            proxy_set = False
+            try:
+                address = adb_refresh.normalize_address(raw_address)
+                item["address"] = address
+                item["message"] = "连接手机 ADB…"
+                item["model"] = await adb_refresh.connect(address)
+                item["message"] = "唤醒屏幕并设置代理…"
+                await adb_refresh.wake(address)
+                await adb_refresh.set_proxy(address, job["proxy"])
+                proxy_set = True
+                item["message"] = "冷启动中国移动 App…"
+                await adb_refresh.force_stop(address)
+                await adb_refresh.launch(address)
+                item["message"] = "等待 App 登录并抓包…"
+                if await _wait_adb_capture(item, timeout):
+                    item["status"] = "success"
+                    item["message"] = "已抓到新凭证并更新（稍后自动验证余额）"
+                    ok_count += 1
+                else:
+                    item["status"] = "failed"
+                    item["message"] = ("没抓到登录请求：请确认这台手机已装证书（第 2 步）、"
+                                       "App 已登录本机号码；必要时用远程控制点一下「一键登录」后再试")
+                    fail_count += 1
+            except adb_refresh.AdbError as err:
+                item["status"] = "failed"
+                item["message"] = str(err)
+                fail_count += 1
+            except Exception as err:  # noqa: BLE001 - 单台手机失败不能中断整批
+                item["status"] = "failed"
+                item["message"] = f"自动重抓异常：{type(err).__name__}: {err}"
+                fail_count += 1
+            finally:
+                if address:
+                    if proxy_set:
+                        try:
+                            await adb_refresh.clear_proxy(address)
+                        except Exception:  # noqa: BLE001 - 清理失败不覆盖主结果
+                            pass
+                    try:
+                        await adb_refresh.force_stop(address)
+                    except Exception:  # noqa: BLE001
+                        pass
+                item["finished_at"] = time.time()
+    except asyncio.CancelledError:
+        raise
+    except Exception as err:  # noqa: BLE001
+        store.event("adb_refresh_error", f"自动重抓异常：{type(err).__name__}: {err}",
+                    level="error")
+    finally:
+        job["running"] = False
+        job["finished_at"] = time.time()
+        job["summary"] = f"成功 {ok_count} 个，失败 {fail_count} 个"
+        try:
+            store.event("adb_refresh_done", f"自动重抓完成：{job['summary']}",
+                        level="info" if not fail_count else "warning")
+        except Exception:  # noqa: BLE001
+            pass
+        if job.get("started_by_job"):
+            try:
+                await set_capture("stop")
+            except Exception:  # noqa: BLE001
+                pass

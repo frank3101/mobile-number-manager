@@ -8,6 +8,11 @@ WORKDIR /app
 
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
+# adb 客户端用于「自动重抓」：通过无线 ADB 控制专用手机开代理/冷启动 App。
+RUN apt-get update \
+    && (apt-get install -y --no-install-recommends adb \
+        || apt-get install -y --no-install-recommends android-tools-adb) \
+    && rm -rf /var/lib/apt/lists/*
 
 COPY app/ ./app/
 # 图标以 base64 文本入库，构建时还原为二进制（避免仓库内二进制文件）
